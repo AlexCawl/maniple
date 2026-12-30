@@ -39,6 +39,46 @@ Each call returns a promise. Zod applies defaults and transforms before
 when a nested workflow has stricter validation. The callable exposes its
 name, description, and input schema through the read-only `meta` property.
 
+## Agent calls
+
+Agent calls require an active Maniple run with a harness adapter.
+
+```ts
+import { agent, session, workflow, z } from "maniple";
+
+export default workflow({
+  name: "fix",
+  description: "Fix an issue and request an independent review",
+  input: z.object({ issue: z.string() }),
+  async run({ issue }) {
+    await using developer = await session();
+    await developer.run(`Fix this issue: ${issue}`);
+
+    const review = await agent({
+      prompt: `Review the changes against this issue: ${issue}`,
+      output: z.object({ approved: z.boolean(), feedback: z.string() }),
+    });
+
+    if (!review.approved) {
+      await developer.run(review.feedback);
+    }
+    return await developer.run("Summarize your changes");
+  },
+});
+```
+
+`agent()` opens a fresh conversation for one turn and closes it even on
+failure. `session()` keeps the conversation across sequential `run()` calls.
+Use separate sessions for parallel work. Both calls accept a string for a
+text reply or `{ prompt, output }` for a JSON reply validated by Zod.
+The SDK
+applies Zod validation and transforms to the final reply after the turn succeeds.
+
+`await using` closes a session on scope exit. You can also call
+`await developer.close()` explicitly. Closing is idempotent, rejects new
+turns immediately, and waits for the current turn to finish. The runtime
+closes remaining sessions when the run ends.
+
 ## Local commands
 
 `exec(command, args?)` starts a program directly. Pass arguments as separate

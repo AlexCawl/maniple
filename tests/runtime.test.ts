@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import type { HarnessSession } from "../src/harnesses/harness.ts";
-import { workflow, z } from "../src/index.ts";
+import { session, workflow, z } from "../src/index.ts";
 import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime, currentRun } from "../src/runtime/runtime.ts";
 
@@ -21,6 +21,45 @@ test("the runtime opens sessions on demand in the selected project", async (t) =
   assert.deepEqual(createSession.mock.calls[0].arguments, [
     { cwd: runtime.cwd },
   ]);
+});
+
+test("the registry defers validation and snapshots the result after session cleanup", async (t) => {
+  const cleanup = Promise.withResolvers<void>();
+  const close = t.mock.fn(() => cleanup.promise);
+  const runtime = createRuntime({
+    cwd: import.meta.dirname,
+    harness: {
+      async createSession() {
+        return {
+          run: async (prompt) => prompt,
+          interrupt: async () => {},
+          close,
+        };
+      },
+    },
+  });
+  const runs = createRunRegistry(runtime);
+  const validate = t.mock.fn(() => true);
+  const result = { count: 1 };
+  const work = workflow({
+    name: "work",
+    description: "Open a session",
+    input: z.object({}).refine(validate),
+    async run() {
+      await session();
+      return result;
+    },
+  });
+
+  const id = runs.start(work, {});
+  assert.equal(validate.mock.callCount(), 0);
+  await t.waitFor(() => assert.equal(close.mock.callCount(), 1));
+  assert.equal(validate.mock.callCount(), 1);
+  assert.deepEqual(runs.get(id), { status: "running" });
+  cleanup.resolve();
+  await t.waitFor(() => assert.equal(runs.get(id)?.status, "completed"));
+  result.count++;
+  assert.deepEqual(runs.get(id), { status: "completed", result: { count: 1 } });
 });
 
 test("nested workflows share their own run context across concurrent calls", async () => {

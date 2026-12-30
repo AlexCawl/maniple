@@ -52,7 +52,7 @@ Once cancellation is requested, Maniple SHALL prevent new commands, sessions, ag
 - **THEN** the operation rejects with `AbortError` before starting work
 
 ### Requirement: Structured agent responses
-Maniple SHALL validate the final agent response when a workflow requests structured output.
+`agent()` and `session.run()` SHALL return text for a string prompt. For `{ prompt, output }`, they SHALL parse the final reply as JSON, validate it against that turn's Zod schema, and return the inferred parsed value.
 
 #### Scenario: Malformed review
 - **WHEN** a review omits a required approval decision

@@ -58,6 +58,23 @@ session factory, and abort signal once per top-level run using Node.js
 `AsyncLocalStorage`. Nested calls share this context without opening a
 session. Pure workflows also work outside the runtime.
 
+### Agent calls and session lifetime
+
+Use the active run's session factory for both SDK calls. Each `agent()`
+opens a new handle for one turn and awaits its closure in `finally`.
+`session()` keeps a handle across turns and implements `Symbol.asyncDispose`
+for `await using`. The runtime uses a per-run `AsyncDisposableStack` to
+close any remaining sessions on return or failure.
+
+Track a session's active turn through reply validation. Reject overlapping
+turns to keep conversation order explicit. Closing blocks new turns, waits
+for any active turn to settle, and shares one close promise across callers.
+
+The adapter receives the prompt and optional Zod schema for that turn. It
+returns the final message as text. For structured replies, the SDK decodes
+JSON and awaits `parseAsync`, including when the adapter supports native
+structured output. The schema's output type determines the result type.
+
 ### Command execution
 
 Use Node.js `spawn` with an argument array and no shell. Inherit the active
