@@ -1,5 +1,5 @@
 {
-  "name": "maniple-local",
+  "name": "maniple",
   "interface": {
     "displayName": "Maniple"
   },
@@ -7,8 +7,10 @@
     {
       "name": "maniple",
       "source": {
-        "source": "local",
-        "path": "./plugins/maniple"
+        "source": "npm",
+        "package": "maniple",
+        "version": "0.2.0",
+        "registry": "https://github.com/AlexCawl/maniple/releases/download/v0.2.0/"
       },
       "policy": {
         "installation": "AVAILABLE",

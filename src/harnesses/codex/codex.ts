@@ -18,6 +18,26 @@ function startServer(cwd: string, command: CodexCommand) {
   return { cwd, client, ready };
 }
 
+export async function isTrustedProject(cwd: string) {
+  // Query the profile without starting a thread or loading the project's MCP servers.
+  const server = startServer(import.meta.dirname, ["codex"]);
+  await using client = server.client;
+  await server.ready;
+  const { config, layers } = await client.request("config/read", {
+    cwd,
+    includeLayers: true,
+    excludeOrigins: true,
+  });
+  const user = layers.find(
+    ({ name, disabledReason }) =>
+      name.type === "user" && name.profile === null && disabledReason == null,
+  );
+  return (
+    user?.config.projects?.[cwd]?.trust_level === "trusted" &&
+    config.projects?.[cwd]?.trust_level === "trusted"
+  );
+}
+
 export function createCodexHarness({
   command = ["codex"],
   ...options

@@ -5,11 +5,11 @@ description: Create, edit or debug a Maniple TypeScript workflow in .agents/work
 
 # Write a Maniple workflow
 
-Find the project root used by the Maniple server. Check existing workflows
-for names and conventions. Use the project's installed `maniple` SDK.
-The local plugin expects a built checkout linked at `node_modules/maniple`.
-If tools are missing, check `codex mcp get maniple --json` at that root.
-The plugin server is opt-in. Keep an existing manual registration intact.
+Work at the trusted project root opened in Codex. Check existing workflows
+for names and conventions. The plugin includes the SDK and compiler.
+Create only requested workflow sources. Leave project settings, dependencies
+and any manual MCP registration intact. If tools are missing, check
+`codex mcp get maniple --json` at that root. Respect disabled servers.
 
 ## Define the tool
 
@@ -48,22 +48,23 @@ bounded retries and parallelism in TypeScript.
 
 ## Check the result
 
-1. Run the project's type check and ensure it includes the workflow file.
-   Hidden directories can be excluded. For the linked checkout, this
-   standalone check uses Maniple's TypeScript compiler. Substitute the
-   actual workflow path.
+1. Replace `<skill-directory>` with the absolute directory containing this
+   installed SKILL.md. Pass the actual workflow files to the bundled checker.
+   It checks types and imported helpers without executing project code.
 
    ```sh
-   node node_modules/maniple/node_modules/typescript/bin/tsc \
-     --ignoreConfig --noEmit --target esnext --module nodenext --strict \
-     --erasableSyntaxOnly --allowImportingTsExtensions .agents/workflows/issue-key.ts
+   node "<skill-directory>/../../dist/plugin/check.js" .agents/workflows/issue-key.ts
    ```
 
-2. In a trusted project, review imports before checking discovery. With the
-   plugin layout, run `node node_modules/maniple/dist/mcp/stdio.js --codex-read-only < /dev/null`
-   from the project root in a POSIX shell. This checks startup without
-   calling workflow bodies. Read-only applies only to Codex threads.
-3. Restart the server to refresh tools when existing runs can be discarded.
-   Check the published name and schema. If execution is in scope, use a
-   representative input and poll `maniple_get_run({ runId })` on the same
-   server until terminal. Report any unverified steps or required restart.
+   The plugin resolves `"maniple"` internally. Editor completion requires
+   separate project support. A manual server uses its own project SDK.
+
+2. Review all imports before reconnecting. Discovery runs module code with
+   host permissions. Read-only applies only to Codex threads.
+3. After creating or editing a workflow, tell the user to open a new Codex
+   chat at the same root. The current chat keeps its original tools. Keep it
+   open to finish or cancel existing runs. A new connection cannot look up
+   their IDs and restarting the server discards them.
+4. In the new chat check the published name and schema. If execution is in
+   scope, use a representative input and poll `maniple_get_run({ runId })`
+   on the same connection until terminal. Report any unverified steps.

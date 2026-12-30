@@ -13,6 +13,7 @@
   },
   "include": [
     "src",
+    "scripts",
     "tests",
     "examples/.agents/workflows",
     "plugins/maniple/skills/workflow-authoring/assets"

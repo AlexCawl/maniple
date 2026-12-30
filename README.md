@@ -7,53 +7,94 @@ See [VISION.md](VISION.md) for the project goals.
 
 ## Install the Codex plugin
 
-Use Node.js 24.12.0 or later, npm and a Codex CLI with local plugin
-support. From the Maniple checkout, build the SDK and register the
-[local marketplace](.agents/plugins/marketplace.json).
+Use Node.js 24.12.0 or later, Git with SHA-256 support, npm and Codex CLI
+on `PATH`. The release tests use Codex CLI 0.180.0 and npm 11.21.3 on
+macOS. Pick a published tag from [GitHub Releases](https://github.com/AlexCawl/maniple/releases)
+and use that tag in place of `v0.2.0` below. For an unreleased checkout,
+use the [local marketplace](#package-the-codex-plugin).
 
 ```sh
-npm ci
-npm run build
-codex plugin marketplace add "$PWD"
-codex plugin add maniple@maniple-local
+codex plugin marketplace add AlexCawl/maniple --ref v0.2.0
+codex plugin add maniple@maniple
 ```
 
-The [workflow-authoring skill](plugins/maniple/skills/workflow-authoring/SKILL.md)
-is available in new Codex sessions. Installation leaves the MCP server
-disabled. You can use the skill with an existing manual server registration.
+The first command registers the tagged marketplace once per profile.
+The second uses npm to fetch metadata and the verified package directly
+from that GitHub Release. It installs the server, SDK, dependencies, type checker and
+[workflow-authoring skill](plugins/maniple/skills/workflow-authoring/SKILL.md).
+You need no registry account or project setup. The starter can run offline
+after installation. Agent calls still need access to the configured model.
 
-### Enable tools in one project
+**Review workflow imports before trusting a project.** Discovery executes
+module code on the host. The plugin requests read-only Codex threads with
+approval policy `never`. Workflow code and `exec()` retain host permissions.
 
-Start at the root of a trusted ESM project. Link the built checkout so the
-server and workflows share the same SDK. Replace the path below.
-
-```sh
-npm install --save-dev --install-links=false /absolute/path/to/maniple
-```
-
-Review the workflows and their dependencies first. Discovery executes
-module code on the host. The plugin uses `--codex-read-only` for Codex
-threads. Workflow code and `exec()` still have host permissions.
-
-Add this section to the project's `.codex/config.toml` if you have no
-manual `[mcp_servers.maniple]` entry. Keep it out of your global config.
-
-```toml
-[plugins."maniple@maniple-local".mcp_servers.maniple]
-enabled = true
-```
-
-Run `codex mcp get maniple --json` at the project root and check for
-`"enabled": true`. Open Codex there so it can find `node_modules/maniple`
-and `.agents/workflows/`. Try this request.
+Open Codex at a project root explicitly trusted in your Codex profile.
+The plugin checks the exact directory against the user and effective
+configuration before importing any workflow. If Codex cannot confirm trust,
+only the two run controls are available. Open the trusted root directly
+when working in a subdirectory. Try this request.
 
 > Use the Maniple workflow-authoring skill to create an issue_key workflow
-> that returns BUG-42 for issue number 42.
+> that returns BUG-42 for issue number 42. Check its types.
 
-Restart the MCP server or open a fresh Codex session after editing workflows.
-Set the project override to `false` and restart to disable the server.
-For a different working directory or SDK layout, use the
-[manual setup](#connect-codex-manually).
+### Check and refresh workflows
+
+The skill runs the bundled checker without executing the workflow or writing
+project configuration. For a direct check, substitute the installed version
+and workflow path as needed.
+
+```sh
+plugin="${CODEX_HOME:-$HOME/.codex}/plugins/cache/maniple/maniple/0.2.0"
+node "$plugin/dist/plugin/check.js" .agents/workflows/issue-key.ts
+```
+
+The checker and plugin resolve `"maniple"` to the bundled SDK, including in
+local helpers. Keep other dependencies available in the project. A standalone
+editor may report TS2307 and omit SDK completions without a local dependency.
+The plugin leaves editor settings and `tsconfig.json` untouched.
+
+After creating or editing a workflow, **open a new Codex chat at the same
+root**. It loads the new schema and implementation together. Ask Codex to
+call `issue_key` with `{"number":42}` and poll `maniple_get_run`. Keep the old
+chat open to finish or cancel its runs. Run IDs belong to one connection
+and a server restart discards them.
+
+### Disable or migrate
+
+To disable the plugin server in one trusted project, put this section in its
+`.codex/config.toml` and open a fresh chat.
+
+```toml
+[plugins."maniple@maniple".mcp_servers.maniple]
+enabled = false
+```
+
+Check the effective registration with `codex mcp get maniple --json`.
+A manual `[mcp_servers.maniple]` entry takes precedence. Keep that entry
+and your linked SDK to pin a project version. To switch to the bundled
+server, remove the manual entry and any old `enabled = true` override.
+Keep explicit disablement where desired. Existing workflow imports stay
+the same. Remove the SDK link only if nothing else needs it.
+
+To migrate from the local marketplace, finish active runs. Copy any explicit
+disablement to the new plugin ID above before enabling the release. Remove
+the local registration and follow the installation steps above.
+
+```sh
+codex plugin remove maniple@maniple-local
+codex plugin marketplace remove maniple-local
+```
+
+The tag pins the version. To upgrade or roll back, finish active runs,
+remove the current registration, then repeat installation with the chosen
+release tag. To return to a local archive, use `maniple@maniple-local`
+in project overrides and `maniple-local` in the checker cache path.
+
+```sh
+codex plugin remove maniple@maniple
+codex plugin marketplace remove maniple
+```
 
 ## Try the example
 
@@ -241,7 +282,8 @@ closes remaining sessions when the run ends.
 
 Put each published workflow in a separate `.ts` file directly under
 `.agents/workflows/`. Use the default export, as in the `fix` example above.
-The project must be able to import `maniple`. Use a unique name of 1–128
+The plugin supplies `maniple`. Manual setups need a project dependency.
+Use a unique name of 1–128
 ASCII letters, digits, dots, underscores or hyphens and a nonempty description.
 The input must convert to JSON Schema with an object at the root. This
 restriction applies only to workflows published over MCP.
@@ -252,7 +294,8 @@ descriptions and input schemas, followed by the built-in tools
 or empty directory leaves only these two tools. Discovery skips subdirectories,
 symbolic link entries and `.d.ts` files. The workflow directory must resolve
 inside the project. Invalid exports, duplicate or reserved names, import
-failures and unsupported schemas stop startup. Restart to pick up changes.
+failures and unsupported schemas stop startup. Open a new chat for plugin
+changes or restart a manually configured server.
 
 The server routes console logs to stderr. Reserve stdout for MCP messages.
 
@@ -356,13 +399,84 @@ interruption, and cleanup.
 These tests launch a local Node.js fixture over stdio. They need no Codex
 installation, account, or model access.
 
+### Package the Codex plugin
+
+After `npm ci`, run `npm run build:plugin` with `tar` on PATH. It compiles
+a fresh SDK and server, copies the locked runtime dependencies and skill,
+and produces `dist/maniple-<version>.tar.gz` and its unpacked marketplace.
+The [plugin manifest](plugins/maniple/.codex-plugin/plugin.json) sets the
+version for the archive, installed entry point and SDK. Distribute the
+archive intact, including the hidden marketplace and plugin manifests.
+
+To install this local build, keep the unpacked directory as the marketplace
+source. Run these commands from the checkout.
+
+```sh
+codex plugin marketplace add "$PWD/dist/maniple-0.2.0"
+codex plugin add maniple@maniple-local
+```
+
+To prepare GitHub assets locally, run `npm run build:release -- v0.2.0`
+with the tag matching the plugin and marketplace versions. This also builds
+the local marketplace. The two files under `dist/release/` are the plugin
+package `maniple-0.2.0.tgz` and the static npm metadata file `maniple`.
+The build checks the packed files and computes SHA-512 from the final
+archive. It publishes nothing.
+
+Run `npm run test:release` after the release build. It uses a temporary
+tagged SHA-256 Git repository and a local HTTPS server with a temporary
+OpenSSL certificate. It checks installation and integrity failure, then
+runs the plugin tests offline with npm blocked. Use macOS with
+`sandbox-exec` or Linux with unprivileged user and network namespaces.
+
+### Publish a Codex plugin release
+
+1. Choose a version such as `0.2.0` or `0.3.0-rc.1`. Update the plugin
+   manifest, the version and registry URL in `.agents/plugins/marketplace.json`,
+   and the version reported by `src/mcp/server.ts`. Check the README examples.
+2. Run `npm ci`, `npm run check`, `npm run build:release -- v0.2.0`,
+   `node --test tests/plugin.integration.ts` and `npm run test:release`
+   with the selected tag. Commit the reviewed sources and manifests.
+   Keep `dist/` out of Git.
+3. On the reviewed commit, run `git tag v0.2.0` and
+   `git push origin refs/tags/v0.2.0`, substituting the chosen tag.
+   [Release Codex plugin](.github/workflows/release.yml) validates the
+   tagged commit and tests both installations. Only the publishing job
+   can write releases. It compares both asset digests with the tested
+   files before publishing the draft. Prereleases leave the stable
+   release marked latest.
+
+If publication fails, inspect the failed run and its draft in GitHub
+Releases. For a transient upload failure, delete only the matching failed
+draft, keep its tag and rerun the failed job. If the release is already
+public, leave it intact and use a new version for corrections.
+
+For the first public release, verify anonymous downloads from a clean
+profile. Run this from the matching source checkout with the published tag.
+
+```sh
+profile=$(mktemp -d)
+mkdir "$profile/codex"
+(
+  cd "$profile" || exit 1
+  env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" GIT_TERMINAL_PROMPT=0 \
+    codex plugin marketplace add AlexCawl/maniple --ref v0.2.0 &&
+  env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" \
+    codex plugin add maniple@maniple
+) &&
+  MANIPLE_TEST_RELEASE_PROFILE="$profile/codex" node --test tests/plugin.integration.ts
+```
+
+Expect the pinned version and passing tests for the starter in two trusted
+projects. Remove the temporary profile afterwards.
+
 ### Local plugin test
 
-Run `npm run test:plugin` with the Codex CLI on `PATH`. It builds Maniple,
-installs the local plugin in a temporary Codex profile and checks project
-activation. It copies the installed skill's [starter](plugins/maniple/skills/workflow-authoring/assets/issue-key.ts)
-into a temporary project and calls it through Codex App Server. No login
-or model turn is needed.
+Run `npm run test:plugin` with the Codex CLI on `PATH`. It installs the
+packaged marketplace in isolated profiles, checks trust and manual overrides,
+and runs the installed [starter](plugins/maniple/skills/workflow-authoring/assets/issue-key.ts)
+in two clean projects. It also checks SDK resolution, type errors and
+catalog refresh during an active run. No login or model turn is needed.
 
 ### Local Codex session test
 
@@ -393,4 +507,5 @@ history only. Both threads share the project files and local profile.
 - `src/sdk/` defines the workflow API exported through `src/index.ts`.
 - `src/runtime/` tracks background runs and opens sessions through an injected harness.
 - `src/harnesses/` defines the adapter and session contracts and contains the Codex adapter.
+- `src/plugin/` handles trusted plugin discovery and isolated type checking.
 - `src/mcp/` serves trusted workflows and run management tools over stdio.

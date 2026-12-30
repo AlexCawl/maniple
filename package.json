@@ -13,9 +13,12 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:plugin": "node scripts/package-plugin.ts",
+    "build:release": "node scripts/package-release.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",
-    "test:plugin": "npm run build && node --test tests/plugin.integration.ts",
+    "test:plugin": "npm run build:plugin && node --test tests/plugin.integration.ts",
+    "test:release": "node --test tests/release.integration.ts",
     "test:codex": "node --test tests/codex.integration.ts",
     "test:mcp:codex": "npm run build && codex login status && node --test tests/mcp.integration.ts",
     "lint": "eslint . --max-warnings 0",
@@ -26,15 +29,15 @@
   "devDependencies": {
     "@eslint/js": "~10.0.1",
     "@modelcontextprotocol/client": "~2.6.0",
-    "@types/node": "~24.12.4",
     "eslint": "~10.17.0",
     "eslint-config-prettier": "~10.2.0",
     "prettier": "3.10.3",
-    "typescript": "~6.0.3",
     "typescript-eslint": "~8.77.0"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "~2.6.0",
+    "@types/node": "~24.12.4",
+    "typescript": "~6.0.3",
     "zod": "~4.6.7"
   }
 }

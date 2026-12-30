@@ -12,6 +12,7 @@ type Requests = {
     clientInfo: { name: string; title: string; version: string };
     capabilities: null;
   };
+  "config/read": { cwd: string; includeLayers: true; excludeOrigins: true };
   "thread/start": { cwd: string; ephemeral: true } & ThreadOverrides;
   "turn/start": {
     threadId: string;
@@ -22,8 +23,27 @@ type Requests = {
   "thread/unsubscribe": { threadId: string };
 };
 
+const projectConfig = z.object({
+  projects: z
+    .record(z.string(), z.object({ trust_level: z.string().optional() }))
+    .optional(),
+});
+
 const responses = {
   initialize: z.object({ userAgent: z.string() }),
+  "config/read": z.object({
+    config: projectConfig,
+    layers: z.array(
+      z.object({
+        name: z.object({
+          type: z.string(),
+          profile: z.string().nullable().optional(),
+        }),
+        disabledReason: z.string().nullish(),
+        config: projectConfig,
+      }),
+    ),
+  }),
   "thread/start": z.object({
     sandbox: z.object({ type: z.string() }).optional(),
     approvalPolicy: z.unknown().optional(),

@@ -1,0 +1,86 @@
+name: Release Codex plugin
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'AlexCawl/maniple' && !github.event.deleted
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      metadata_sha256: ${{ steps.checksums.outputs.metadata }}
+      archive_sha256: ${{ steps.checksums.outputs.archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the tagged commit
+        run: |
+          test "$(git rev-parse --show-object-format)" = sha256
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --verify "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+          package-manager-cache: false
+      - name: Install release test tools
+        run: |
+          npm install --prefix "$RUNNER_TEMP/cli" --ignore-scripts --no-audit --no-fund npm@11.21.3 @openai/codex@0.180.0
+          echo "$RUNNER_TEMP/cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check and build both packages
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check
+          npm run build:release -- "$GITHUB_REF_NAME"
+      - name: Test local and release installations
+        run: |
+          node --test tests/plugin.integration.ts
+          npm run test:release
+      - name: Record tested asset digests
+        id: checksums
+        working-directory: dist/release
+        run: |
+          echo "metadata=$(shasum -a 256 maniple | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "archive=$(shasum -a 256 maniple-*.tgz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin
+          path: dist/release/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin
+          path: dist/release
+      - name: Publish verified draft
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          METADATA_SHA256: ${{ needs.build.outputs.metadata_sha256 }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/publish-release.ts
