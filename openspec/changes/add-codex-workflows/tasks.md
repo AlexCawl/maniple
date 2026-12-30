@@ -9,10 +9,10 @@
 
 ## 2. Codex adapter
 
-- [ ] 2.1 Start App Server over stdio with the local profile and project directory. Verify initialization and fresh ephemeral threads using a fake server.
-- [ ] 2.2 Route interleaved events by thread and turn. Test final replies, structured output, failed turns, and unsupported approval requests.
-- [ ] 2.3 Implement interruption and cleanup. Test unsubscribe, rejection after close, and pending calls on process exit.
-- [ ] 2.4 Document and run an opt-in read-only test with local Codex. Verify project instructions, two-turn marker recall, and a separate empty thread.
+- [x] 2.1 Start App Server over stdio with the local profile and project directory. Verify initialization and fresh ephemeral threads using a fake server.
+- [x] 2.2 Route interleaved events by thread and turn. Test final replies, structured output, failed turns, and unsupported approval requests.
+- [x] 2.3 Implement interruption and cleanup. Test unsubscribe, rejection after close, and pending calls on process exit.
+- [x] 2.4 Document and run an opt-in read-only test with local Codex. Verify project instructions, two-turn marker recall, and a separate empty thread.
 
 ## 3. MCP integration
 

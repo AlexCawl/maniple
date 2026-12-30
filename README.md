@@ -41,7 +41,10 @@ name, description, and input schema through the read-only `meta` property.
 
 ## Agent calls
 
-Agent calls require an active Maniple run with a harness adapter.
+Agent calls require an active Maniple run with a harness adapter. The internal
+Codex adapter runs turns on ephemeral App Server threads. It uses the local
+profile and declines requests for extra permissions, command execution approval,
+and file change approval.
 
 ```ts
 import { agent, session, workflow, z } from "maniple";
@@ -71,7 +74,7 @@ export default workflow({
 failure. `session()` keeps the conversation across sequential `run()` calls.
 Use separate sessions for parallel work. Both calls accept a string for a
 text reply or `{ prompt, output }` for a JSON reply validated by Zod.
-The SDK
+The Codex adapter sends the schema's input shape as JSON Schema. The SDK
 applies Zod validation and transforms to the final reply after the turn succeeds.
 
 `await using` closes a session on scope exit. You can also call
@@ -122,12 +125,42 @@ npm run build
 | `npm test`             | Run `tests/**/*.test.ts` with the Node.js test runner. |
 
 Use `npm run format` to apply Prettier. Default tests run directly from
-TypeScript without a build or a Codex login.
+TypeScript without a build or a Codex login. Codex integrations are opt-in.
 Use explicit `.ts` extensions for relative source imports. The build
 emits ESM JavaScript and type declarations in
 `dist/` and excludes tests.
+
+Run `node --test tests/codex.test.ts` to check Codex startup, turn handling,
+interruption, and cleanup.
+These tests launch a local Node.js fixture over stdio. They need no Codex
+installation, account, or model access.
+
+### Local Codex session test
+
+Install Codex CLI on `PATH` and sign in with `codex login`. From the Maniple
+checkout, run the following commands.
+
+```sh
+codex login status
+npm run test:codex
+```
+
+This opt-in test uses three real model turns on your local Codex profile
+and counts toward its usage limits. It times out after 180 seconds.
+`npm test` and `npm run check` exclude it.
+
+The test starts two ephemeral threads in the repository root. Before sending
+a prompt on either thread, it checks that Codex loaded the root `AGENTS.md`
+and confirmed a read-only sandbox with approval policy `never`. These settings
+apply only to the test threads. The prompts request no tool use.
+
+The first turn returns the project language and vision filename as structured
+data. The second must recall a random marker from the first. A fresh `agent()`
+receives the same recall prompt and must return `NONE`. This checks conversation
+history only. Both threads share the project files and local profile.
 
 ## Modules
 
 - `src/sdk/` defines the workflow API exported through `src/index.ts`.
 - `src/runtime/` tracks background runs and opens sessions through an injected harness.
+- `src/harnesses/` defines the adapter and session contracts and contains the Codex adapter.
