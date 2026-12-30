@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "maniple": {
+      "command": "node",
+      "args": ["node_modules/maniple/dist/mcp/stdio.js", "--codex-read-only"],
+      "env_vars": ["CODEX_HOME"],
+      "enabled": false
+    }
+  }
+}

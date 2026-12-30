@@ -1,0 +1,4 @@
+interface:
+  display_name: "Maniple Workflows"
+  short_description: "Write and check typed Maniple workflows"
+  default_prompt: "Use $workflow-authoring to create a Maniple workflow for this project."

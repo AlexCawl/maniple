@@ -3,9 +3,7 @@
     "target": "ES2024",
     "lib": ["ES2024"],
     "module": "NodeNext",
-    "paths": {
-      "maniple": ["./src/index.ts"]
-    },
+    "paths": { "maniple": ["./src/index.ts"] },
     "types": ["node"],
     "strict": true,
     "noEmit": true,
@@ -13,5 +11,10 @@
     "verbatimModuleSyntax": true,
     "rewriteRelativeImportExtensions": true
   },
-  "include": ["src", "tests", "examples/.agents/workflows"]
+  "include": [
+    "src",
+    "tests",
+    "examples/.agents/workflows",
+    "plugins/maniple/skills/workflow-authoring/assets"
+  ]
 }

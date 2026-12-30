@@ -15,6 +15,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",
+    "test:plugin": "npm run build && node --test tests/plugin.integration.ts",
     "test:codex": "node --test tests/codex.integration.ts",
     "test:mcp:codex": "npm run build && codex login status && node --test tests/mcp.integration.ts",
     "lint": "eslint . --max-warnings 0",

@@ -1,0 +1,20 @@
+{
+  "name": "maniple-local",
+  "interface": {
+    "displayName": "Maniple"
+  },
+  "plugins": [
+    {
+      "name": "maniple",
+      "source": {
+        "source": "local",
+        "path": "./plugins/maniple"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "maniple",
+  "version": "0.1.0",
+  "description": "Write TypeScript workflows and run them as local MCP tools in Codex.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Maniple",
+    "shortDescription": "Write and run typed workflows",
+    "category": "Developer Tools"
+  }
+}

@@ -5,6 +5,56 @@ Codex, start commands and compose other workflows. The caller gets a run ID
 immediately and can keep working while the workflow runs.
 See [VISION.md](VISION.md) for the project goals.
 
+## Install the Codex plugin
+
+Use Node.js 24.12.0 or later, npm and a Codex CLI with local plugin
+support. From the Maniple checkout, build the SDK and register the
+[local marketplace](.agents/plugins/marketplace.json).
+
+```sh
+npm ci
+npm run build
+codex plugin marketplace add "$PWD"
+codex plugin add maniple@maniple-local
+```
+
+The [workflow-authoring skill](plugins/maniple/skills/workflow-authoring/SKILL.md)
+is available in new Codex sessions. Installation leaves the MCP server
+disabled. You can use the skill with an existing manual server registration.
+
+### Enable tools in one project
+
+Start at the root of a trusted ESM project. Link the built checkout so the
+server and workflows share the same SDK. Replace the path below.
+
+```sh
+npm install --save-dev --install-links=false /absolute/path/to/maniple
+```
+
+Review the workflows and their dependencies first. Discovery executes
+module code on the host. The plugin uses `--codex-read-only` for Codex
+threads. Workflow code and `exec()` still have host permissions.
+
+Add this section to the project's `.codex/config.toml` if you have no
+manual `[mcp_servers.maniple]` entry. Keep it out of your global config.
+
+```toml
+[plugins."maniple@maniple-local".mcp_servers.maniple]
+enabled = true
+```
+
+Run `codex mcp get maniple --json` at the project root and check for
+`"enabled": true`. Open Codex there so it can find `node_modules/maniple`
+and `.agents/workflows/`. Try this request.
+
+> Use the Maniple workflow-authoring skill to create an issue_key workflow
+> that returns BUG-42 for issue number 42.
+
+Restart the MCP server or open a fresh Codex session after editing workflows.
+Set the project override to `false` and restart to disable the server.
+For a different working directory or SDK layout, use the
+[manual setup](#connect-codex-manually).
+
 ## Try the example
 
 Use Node.js 24.12.0 or later, npm and a signed-in Codex CLI on `PATH`.
@@ -285,12 +335,12 @@ npm run build
 
 `npm run check` runs the following commands without writing build artifacts.
 
-| Command                | Purpose                                                            |
-| ---------------------- | ------------------------------------------------------------------ |
-| `npm run typecheck`    | Check sources, tests and example workflows with strict TypeScript. |
-| `npm run lint`         | Run ESLint.                                                        |
-| `npm run format:check` | Check formatting with Prettier.                                    |
-| `npm test`             | Run `tests/**/*.test.ts` with the Node.js test runner.             |
+| Command                | Purpose                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------- |
+| `npm run typecheck`    | Check sources, tests, examples and the skill starter with strict TypeScript. |
+| `npm run lint`         | Run ESLint.                                                                  |
+| `npm run format:check` | Check formatting with Prettier.                                              |
+| `npm test`             | Run `tests/**/*.test.ts` with the Node.js test runner.                       |
 
 Use `npm run format` to apply Prettier. Default tests run directly from
 TypeScript without a build or a Codex login. Codex integrations are opt-in.
@@ -305,6 +355,14 @@ Run `node --test tests/codex.test.ts` to check Codex startup, turn handling,
 interruption, and cleanup.
 These tests launch a local Node.js fixture over stdio. They need no Codex
 installation, account, or model access.
+
+### Local plugin test
+
+Run `npm run test:plugin` with the Codex CLI on `PATH`. It builds Maniple,
+installs the local plugin in a temporary Codex profile and checks project
+activation. It copies the installed skill's [starter](plugins/maniple/skills/workflow-authoring/assets/issue-key.ts)
+into a temporary project and calls it through Codex App Server. No login
+or model turn is needed.
 
 ### Local Codex session test
 
