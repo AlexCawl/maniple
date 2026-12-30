@@ -1,6 +1,11 @@
 import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
-import { currentRun, trackOperation } from "../runtime/runtime.ts";
+import {
+  currentRun,
+  currentSignal,
+  trackOperation,
+} from "../runtime/runtime.ts";
+import { deadline, type TimeoutOptions } from "../runtime/timeout.ts";
 
 export interface ExecResult {
   readonly exitCode: number | null;
@@ -11,10 +16,15 @@ export interface ExecResult {
 export async function exec(
   command: string,
   args: readonly string[] = [],
+  options: TimeoutOptions = {},
 ): Promise<ExecResult> {
   const run = currentRun();
-  const signal = run?.signal;
-  signal?.throwIfAborted();
+  using limit = deadline(
+    `Command "${command}"`,
+    options.timeoutMs,
+    currentSignal(),
+  );
+  const { signal } = limit;
   // An object in this position would be treated as spawn options.
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string")) {
     throw new TypeError("Command arguments must be an array of strings");
@@ -38,7 +48,7 @@ export async function exec(
     });
     child.once("close", () => {
       clearTimeout(killTimer);
-      if (signal?.aborted) reject(signal.reason);
+      if (signal.aborted) reject(signal.reason);
       else if (failure) reject(failure);
       else resolve();
     });
@@ -48,6 +58,6 @@ export async function exec(
     text(child.stdout),
     text(child.stderr),
   ]);
-  signal?.throwIfAborted();
+  signal.throwIfAborted();
   return { exitCode: child.exitCode, stdout, stderr };
 }

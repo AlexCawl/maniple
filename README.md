@@ -115,6 +115,22 @@ Each call returns a promise. Zod applies defaults and transforms before
 when a nested workflow has stricter validation. The callable exposes its
 name, description, and input schema through the read-only `meta` property.
 
+## Timeouts
+
+Set `timeoutMs` on a workflow definition to limit each invocation. The
+timer starts before input validation and covers automatic session cleanup
+for the top-level run. Nested workflows inherit the deadline and can set
+a shorter one. Omitting `timeoutMs` adds no limit.
+Values must be integers from 1 to 2,147,483,647 milliseconds.
+
+An expired call rejects with `TimeoutError` from `maniple`. The error
+includes the operation and its duration in milliseconds. An unhandled
+timeout produces a `failed` MCP run. Manual cancellation stays distinct.
+
+The timer can stop waiting for a promise and prevent further SDK work.
+Synchronous JavaScript can delay timers. Existing side effects and
+unmanaged operations can outlive the deadline.
+
 ## Agent calls
 
 Agent calls require an active Maniple run with a harness adapter. The internal
@@ -129,14 +145,18 @@ export default workflow({
   name: "fix",
   description: "Fix an issue and request an independent review",
   input: z.object({ issue: z.string() }),
+  timeoutMs: 300_000,
   async run({ issue }) {
-    await using developer = await session();
-    await developer.run(`Fix this issue: ${issue}`);
+    await using developer = await session({ timeoutMs: 15_000 });
+    await developer.run(`Fix this issue: ${issue}`, { timeoutMs: 120_000 });
 
-    const review = await agent({
-      prompt: `Review the changes against this issue: ${issue}`,
-      output: z.object({ approved: z.boolean(), feedback: z.string() }),
-    });
+    const review = await agent(
+      {
+        prompt: `Review the changes against this issue: ${issue}`,
+        output: z.object({ approved: z.boolean(), feedback: z.string() }),
+      },
+      { timeoutMs: 60_000 },
+    );
 
     if (!review.approved) {
       await developer.run(review.feedback);
@@ -152,6 +172,15 @@ Use separate sessions for parallel work. Both calls accept a string for a
 text reply or `{ prompt, output }` for a JSON reply validated by Zod.
 The Codex adapter sends the schema's input shape as JSON Schema. The SDK
 applies Zod validation and transforms to the final reply after the turn succeeds.
+
+The timeout on `session()` covers opening the session. Pass a second
+argument to `session.run()` to limit an individual turn. A one-shot
+`agent()` timeout includes session startup and output validation. For
+both text and structured prompts, use the same second argument.
+
+Expiry requests interruption of the active turn. If the harness takes
+longer to respond, the caller receives `TimeoutError` and cleanup continues
+in the background. The session stays busy until that turn settles.
 
 `await using` closes a session on scope exit. You can also call
 `await developer.close()` explicitly. Closing is idempotent, rejects new
@@ -218,7 +247,7 @@ loop. Unrelated I/O or a turn that ignores interruption can keep a run in
 
 ## Local commands
 
-`exec(command, args?)` starts a program directly. Pass arguments as separate
+`exec(command, args?, options?)` starts a program directly. Pass arguments as separate
 strings, including paths with spaces. The working directory is the current
 run's project directory, or `process.cwd()` outside a run.
 
@@ -232,6 +261,11 @@ if (exitCode === 0) {
   console.error(stderr);
 }
 ```
+
+Use `exec("npm", ["test"], { timeoutMs: 60_000 })` to limit a single
+command. Pass `[]` for a command without arguments. On expiry, `exec`
+stops the direct child and rejects with `TimeoutError` after it closes.
+Termination can take longer than the configured duration.
 
 `exec` captures stdout and stderr separately as UTF-8 strings. A nonzero
 exit code is a normal result. If a signal terminates the process, `exitCode`

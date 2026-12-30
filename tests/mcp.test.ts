@@ -254,6 +254,43 @@ test("validation, execution and non-JSON results fail only their own runs", asyn
   assert.deepEqual(await mcp.cancel(broken), failure);
 });
 
+test("MCP keeps a timeout failure separate from a concurrent success", async (t) => {
+  using dir = project();
+  dir.write(
+    "work.ts",
+    `
+    export default workflow({
+      name: "work",
+      description: "Handle a request",
+      input: z.strictObject({ key: z.string() }),
+      timeoutMs: 100,
+      async run({ key }) {
+        if (key === "slow") await new Promise(() => {});
+        return key;
+      },
+    });
+  `,
+  );
+  await using mcp = await connect(dir.cwd);
+  const { tools } = await mcp.client.listTools();
+  assert.deepEqual(tools[0].inputSchema.properties, {
+    key: { type: "string" },
+  });
+  const slow = await mcp.start("work", { key: "slow" });
+  const fast = await mcp.start("work", { key: "fast" });
+  assert.deepEqual(await mcp.waitForResult(t, fast), {
+    status: "completed",
+    result: "fast",
+  });
+  const failure = {
+    status: "failed",
+    error: 'Workflow "work" timed out after 100 ms',
+  };
+  assert.deepEqual(await mcp.waitForResult(t, slow), failure);
+  assert.deepEqual(await mcp.cancel(slow), failure);
+  assert.deepEqual(await mcp.get(slow), failure);
+});
+
 test("MCP cancellation stops one command and leaves its sibling run active", async (t) => {
   using dir = project();
   const command = `

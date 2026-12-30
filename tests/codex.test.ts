@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createCodexHarness } from "../src/harnesses/codex/codex.ts";
-import { agent, session, z } from "../src/index.ts";
+import { agent, session, TimeoutError, z } from "../src/index.ts";
 import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
@@ -379,6 +379,27 @@ test("interrupting one active thread leaves another running", async () => {
   await second.run("release");
   assert.equal(await other, "finished");
   await Promise.all([first.close(), second.close()]);
+});
+
+test("a turn timeout interrupts only the selected Codex thread", async (t) => {
+  using dir = project();
+  await using harness = dir.harness();
+  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await runtime.run(async () => {
+    await using worker = await session();
+    await using other = await session();
+    const pending = other.run("hold");
+    await assert.rejects(worker.run("hold", { timeoutMs: 50 }), TimeoutError);
+    await t.waitFor(async () =>
+      assert.equal(await worker.run("release"), "released"),
+    );
+    assert.equal(await pending, "finished");
+  }, {});
+  const interrupts = dir
+    .messages()
+    .filter((m) => m.method === "turn/interrupt");
+  assert.equal(interrupts.length, 1);
+  assert.equal(interrupts[0].params.threadId, "thread-1");
 });
 
 test("cancelling a run interrupts only its active agent and session turns", async (t) => {

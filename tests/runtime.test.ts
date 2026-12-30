@@ -164,3 +164,29 @@ test("a late success cannot replace an accepted cancellation", async (t) => {
     assert.deepEqual(runs.get(id), { status: "cancelled" }),
   );
 });
+
+test("earlier cancellation wins when cleanup outlasts the workflow timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runs = createRunRegistry(runtimeWithoutSessions);
+  const started = Promise.withResolvers<void>();
+  const cleanup = Promise.withResolvers<void>();
+  const work = workflow({
+    name: "work",
+    description: "Wait for cleanup",
+    input: z.object({}),
+    timeoutMs: 100,
+    async run() {
+      started.resolve();
+      await cleanup.promise;
+    },
+  });
+  const id = runs.start(work, {});
+  await started.promise;
+  assert.deepEqual(runs.cancel(id), { status: "cancelling" });
+  t.mock.timers.tick(200);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(runs.get(id), { status: "cancelling" });
+  cleanup.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(runs.get(id), { status: "cancelled" });
+});
