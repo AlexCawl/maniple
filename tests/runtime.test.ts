@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import type { HarnessSession } from "../src/harnesses/harness.ts";
 import { session, workflow, z } from "../src/index.ts";
+import { workflowDirectory } from "../src/mcp/discovery.ts";
 import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime, currentRun } from "../src/runtime/runtime.ts";
 
@@ -21,6 +22,13 @@ test("the runtime opens sessions on demand in the selected project", async (t) =
   assert.deepEqual(createSession.mock.calls[0].arguments, [
     { cwd: runtime.cwd },
   ]);
+});
+
+test("MCP looks for workflows relative to the project root", () => {
+  assert.equal(
+    workflowDirectory(resolve("project")),
+    resolve("project", ".agents", "workflows"),
+  );
 });
 
 test("the registry defers validation and snapshots the result after session cleanup", async (t) => {

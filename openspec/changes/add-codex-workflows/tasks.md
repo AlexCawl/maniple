@@ -16,7 +16,7 @@
 
 ## 3. MCP integration
 
-- [ ] 3.1 Discover trusted workflows and publish their schemas. Verify two distinct tools with an MCP client.
-- [ ] 3.2 Implement background runs and lookup by ID. Test immediate acknowledgement, reversed completion order, and failure reporting.
-- [ ] 3.3 Wire cancellation through commands and sessions. Verify that cancelling one run stops its work and leaves another running.
-- [ ] 3.4 Document local setup, trust boundaries, and result lifetime. Run the example through MCP and retrieve a validated response from Codex.
+- [x] 3.1 Discover trusted workflows and publish their schemas. Verify two distinct tools with an MCP client.
+- [x] 3.2 Implement background runs and lookup by ID. Test immediate acknowledgement, reversed completion order, and failure reporting.
+- [x] 3.3 Wire cancellation through commands and sessions. Verify that cancelling one run stops its work and leaves another running.
+- [x] 3.4 Document local setup, trust boundaries, and result lifetime. Run the example through MCP and retrieve a validated response from Codex.

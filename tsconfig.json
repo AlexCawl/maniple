@@ -13,5 +13,5 @@
     "verbatimModuleSyntax": true,
     "rewriteRelativeImportExtensions": true
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests", "examples/.agents/workflows"]
 }

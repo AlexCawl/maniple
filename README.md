@@ -1,6 +1,82 @@
 # Maniple
 
+Maniple runs local TypeScript workflows as MCP tools. A workflow can call
+Codex, start commands and compose other workflows. The caller gets a run ID
+immediately and can keep working while the workflow runs.
 See [VISION.md](VISION.md) for the project goals.
+
+## Try the example
+
+Use Node.js 24.12.0 or later, npm and a signed-in Codex CLI on `PATH`.
+Review the [example workflow](examples/.agents/workflows/extract-issues.ts)
+before running it. The example uses one real model turn on your local
+Codex profile and counts toward its usage limits.
+
+From the Maniple checkout, run the following commands. If the login check
+fails, sign in with `codex login`.
+
+```sh
+npm ci
+codex login status
+npm run test:mcp:codex
+```
+
+The test builds Maniple and starts a stdio MCP server in `examples/`.
+It calls `extract_issues` with the text `Fix bug-42 after API-7. See BUG-42 for details.`
+The workflow asks Codex for issue keys and checks the reply with Zod.
+The client polls `maniple_get_run` with the returned ID and verifies the
+same result twice. The test times out after 180 seconds.
+
+```json
+{ "status": "completed", "result": { "keys": ["BUG-42", "API-7"] } }
+```
+
+### Connect Codex manually
+
+After building Maniple, add the following entry to the trusted project's
+`.codex/config.toml`. Replace both absolute paths. The working directory
+selects the project whose workflows the server loads.
+
+```toml
+[mcp_servers.maniple]
+command = "node"
+args = ["/absolute/path/to/maniple/dist/mcp/stdio.js", "--codex-read-only"]
+cwd = "/absolute/path/to/maniple/examples"
+```
+
+Run `codex mcp get maniple --json` in the trusted project to check the
+entry. Start a new Codex session and try this request.
+
+> Call extract_issues with "Fix bug-42 after API-7. See BUG-42 for details."
+> Use maniple_get_run with the returned runId until the run finishes.
+
+### Use your own project with manual setup
+
+Build Maniple in its checkout with `npm ci` and `npm run build`. In your
+project, link that checkout so the workflow and server use the same SDK.
+
+```sh
+npm install --save-dev --install-links=false /absolute/path/to/maniple
+```
+
+Set `cwd` in the MCP entry to your project's absolute path. Put the example
+or your own workflow in `.agents/workflows/` under that directory. Use
+TypeScript that Node.js can run directly and an ESM package
+(`"type": "module"` in `package.json`). Rebuild after changing Maniple and
+restart the server after changing a workflow.
+
+### What runs on your machine
+
+Only start the server in a trusted project. Discovery imports workflow
+modules and their dependencies before listing tools. Top-level code,
+workflow bodies and `exec()` run with the server process's host permissions.
+Review them before connecting a client.
+
+`--codex-read-only` requests a read-only sandbox and approval policy
+`never` for every Codex thread. Maniple checks both settings before
+sending a prompt. This flag only applies to Codex threads. Without it,
+the adapter uses the local Codex profile's defaults. Workflow prompts
+and data passed to an agent go to the configured model.
 
 ## Workflows
 
@@ -82,6 +158,64 @@ applies Zod validation and transforms to the final reply after the turn succeeds
 turns immediately, and waits for the current turn to finish. The runtime
 closes remaining sessions when the run ends.
 
+## MCP workflows
+
+Put each published workflow in a separate `.ts` file directly under
+`.agents/workflows/`. Use the default export, as in the `fix` example above.
+The project must be able to import `maniple`. Use a unique name of 1–128
+ASCII letters, digits, dots, underscores or hyphens and a nonempty description.
+The input must convert to JSON Schema with an object at the root. This
+restriction applies only to workflows published over MCP.
+
+`tools/list` returns workflows in filename order with their declared names,
+descriptions and input schemas, followed by the built-in tools
+`maniple_get_run` and `maniple_cancel_run`. Both names are reserved. A missing
+or empty directory leaves only these two tools. Discovery skips subdirectories,
+symbolic link entries and `.d.ts` files. The workflow directory must resolve
+inside the project. Invalid exports, duplicate or reserved names, import
+failures and unsupported schemas stop startup. Restart to pick up changes.
+
+The server routes console logs to stderr. Reserve stdout for MCP messages.
+
+### Background runs
+
+Calling a workflow tool returns `{ runId }` immediately. Call
+`maniple_get_run` with that ID on the same server to check progress.
+Use `maniple_cancel_run` with the same `{ runId }` to request cancellation.
+All tools return structured content and matching JSON text.
+
+| Response                          | Meaning                                                |
+| --------------------------------- | ------------------------------------------------------ |
+| `{ status: "running" }`           | The run is pending. Check again later.                 |
+| `{ status: "cancelling" }`        | Cancellation was requested. Cleanup is pending.        |
+| `{ status: "cancelled" }`         | The run stopped and cleanup finished.                  |
+| `{ status: "completed", result }` | The run finished. A missing return value becomes null. |
+| `{ status: "failed", error }`     | The run failed. The error contains the message.        |
+
+Validation happens after acknowledgement. Invalid workflow input, an
+uncaught exception or a non-JSON result fails that run. An invalid or
+unknown ID fails the lookup or cancellation request.
+
+Run IDs belong to one server process. Keep the same process open for
+follow-up calls. Repeated lookups return the same final state. A restart
+discards all IDs and results, including those from completed runs.
+
+### Cancellation
+
+`maniple_cancel_run` immediately returns `cancelling` for an active run.
+Poll `maniple_get_run` until it returns `cancelled`. Repeating a cancellation
+returns the current state and preserves any final result or error.
+
+Cancellation interrupts active commands and agent turns in the selected
+run, including nested workflows. Starting another command, session, agent
+turn or nested workflow rejects with `AbortError`.
+Maniple waits for the workflow to settle, child processes to close and
+sessions to finish cleanup. A late reply cannot resume a cancelled run.
+
+Cancellation is cooperative. Synchronous code blocks the server's event
+loop. Unrelated I/O or a turn that ignores interruption can keep a run in
+`cancelling`. Cancellation leaves existing file changes in place.
+
 ## Local commands
 
 `exec(command, args?)` starts a program directly. Pass arguments as separate
@@ -117,18 +251,21 @@ npm run build
 
 `npm run check` runs the following commands without writing build artifacts.
 
-| Command                | Purpose                                                |
-| ---------------------- | ------------------------------------------------------ |
-| `npm run typecheck`    | Check sources and tests with strict TypeScript.        |
-| `npm run lint`         | Run ESLint.                                            |
-| `npm run format:check` | Check formatting with Prettier.                        |
-| `npm test`             | Run `tests/**/*.test.ts` with the Node.js test runner. |
+| Command                | Purpose                                                            |
+| ---------------------- | ------------------------------------------------------------------ |
+| `npm run typecheck`    | Check sources, tests and example workflows with strict TypeScript. |
+| `npm run lint`         | Run ESLint.                                                        |
+| `npm run format:check` | Check formatting with Prettier.                                    |
+| `npm test`             | Run `tests/**/*.test.ts` with the Node.js test runner.             |
 
 Use `npm run format` to apply Prettier. Default tests run directly from
 TypeScript without a build or a Codex login. Codex integrations are opt-in.
 Use explicit `.ts` extensions for relative source imports. The build
 emits ESM JavaScript and type declarations in
 `dist/` and excludes tests.
+
+Run `node --test tests/mcp.test.ts` to verify discovery, concurrent runs,
+cancellation and error reporting with an MCP client over stdio.
 
 Run `node --test tests/codex.test.ts` to check Codex startup, turn handling,
 interruption, and cleanup.
@@ -164,3 +301,4 @@ history only. Both threads share the project files and local profile.
 - `src/sdk/` defines the workflow API exported through `src/index.ts`.
 - `src/runtime/` tracks background runs and opens sessions through an injected harness.
 - `src/harnesses/` defines the adapter and session contracts and contains the Codex adapter.
+- `src/mcp/` serves trusted workflows and run management tools over stdio.

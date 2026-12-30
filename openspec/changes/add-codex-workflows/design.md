@@ -38,6 +38,16 @@ The second turn returned the exact UUID supplied only in the first prompt.
 A fresh `agent()` returned `NONE` for the same recall prompt. The configured
 `computer-use` MCP server failed to start. This test did not require it.
 
+### MCP integration test
+
+On 2026-12-30 UTC, `npm run test:mcp:codex` passed on macOS arm64 with
+Node.js 26.15.0, Codex CLI `0.180.0-alpha.5.1` and the existing ChatGPT
+login. The MCP client discovered `extract_issues` through the built stdio
+server, started a run and retrieved the same validated result twice.
+The single Codex turn ran with a confirmed read-only sandbox and approval
+policy `never`. The test took 4.7 seconds and returned `BUG-42` and `API-7`
+in that order, with the duplicate removed.
+
 ## Goals / Non-Goals
 
 Keep workflow code portable. Start with Codex. Defer Claude Code, Qwen Code,
@@ -189,8 +199,86 @@ exposing a session. An internal callback checks thread IDs and instruction
 sources without adding Codex-specific fields to the SDK. Release the thread
 if any check fails.
 
+### MCP workflow discovery
+
+Treat the server's working directory as the trusted project root. Resolve
+`.agents/workflows/` inside that root. Import regular `.ts` source files in
+filename order using Node.js file URLs. Skip declaration files, file
+symlinks and subdirectories. Keep shared helpers in a subdirectory. Importing
+a module executes its top-level code outside the Codex sandbox.
+
+Require one default callable with workflow metadata per module. Key a
+read-only map by the declared name. Accept 1–128 ASCII letters, digits,
+underscores, dots or hyphens and require a nonempty description. Keep both
+source paths in duplicate-name errors. Build the full catalog before opening
+stdio so invalid modules cannot leave a partial tool list.
+
+Convert each Zod schema once with `io: "input"` and require an object root
+for MCP tools. Preserve the callable for later execution through the runtime.
+Use the low-level MCP TypeScript SDK v2 `Server` to handle `tools/list`
+directly. This leaves input parsing and transforms with `workflow()`. Share
+the catalog across protocol negotiation and list requests. Let `serveStdio`
+own the connection and redirect console output to stderr before imports.
+Restart the process to refresh the catalog.
+
+### Background runs
+
+Share one runtime, lazy Codex harness, and in-memory registry across the
+stdio server's protocol instances. Dispose the harness when stdin ends.
+Reserve `maniple_get_run` and `maniple_cancel_run` before publishing tools.
+
+For each workflow tool call, store `running` under a fresh UUID and return
+`{ runId }`. Schedule `runtime.run` with `setImmediate` so acknowledgement
+precedes input parsing and synchronous work. The workflow parses its own
+arguments once. Nested calls share the run. The short MCP request's lifetime
+does not control background work.
+
+Publish `completed` only after session cleanup. Snapshot the result with
+`z.json()`, mapping a top-level `undefined` to `null`. Record validation,
+execution, cleanup, and result errors as `failed` with a message.
+`maniple_get_run({ runId })` reads the state without consuming it. Invalid
+lookups are tool errors. Unknown workflow names are protocol errors. Send
+each tool response as structured content and matching JSON text.
+
+### Run cancellation
+
+Store one `AbortController` per active run. Derive `running` or `cancelling`
+from its signal. Replace the controller with the final state when the
+runtime exits. Cancellation wins over late results and errors. Repeated
+requests return the current state. Keep the public SDK unchanged.
+
+Pass the signal through the existing run context. Check it before dispatch,
+around input parsing and before returning results to the caller. Listen for
+abort during each `agent()` or `session.run()` turn and call that handle's
+`interrupt()`. Remove the listener when the turn settles. A rejected
+interrupt still leaves the turn active. Wait for its actual outcome before
+closing the handle. Keep the shared Codex App Server alive.
+
+Pass the signal to `spawn`. Node can emit `AbortError` before the child
+exits. Wait for `close` and allow one second after `SIGTERM` before sending
+`SIGKILL` to the direct child. Track pending child closures, one-shot calls
+and session openings per run. Drain them during cancellation even if
+`Promise.all` has already rejected. Dispose explicit sessions once.
+
+### Local MCP example
+
+Keep the example under `examples/.agents/workflows/` and start the built
+server with `examples/` as its working directory. The workflow imports the
+public `maniple` package. Resolve this name to the SDK source for type
+checking before a build. At runtime the workflow and server share the
+built SDK and its run context.
+
+Keep the live MCP test separate from the default tests. Use the same
+stdio entry point as a configured client. Pass `--codex-read-only` to
+request and verify the Codex thread overrides from the session test.
+This option leaves host-side workflow code and commands unrestricted.
+Use one MCP connection for discovery, execution and polling by ID. Stop
+polling on any terminal response and close the connection on exit.
+
 ## Risks / Trade-offs
 
 - Fresh history still allows shared files and configured memory. Memory isolation remains unverified.
 - Local defaults can differ from the calling chat. Preserve permission boundaries and decline unsupported approval requests. Only load trusted code because workflows and `exec()` run on the host.
-- Concurrent turns, cancellation, structured output, and background MCP delivery still need integration tests. The probe covered sequential turns only.
+- Concurrent turns and cancellation have fixture coverage. Live Codex tests cover sequential turns and a background run over MCP.
+- Synchronous workflow code can block the server's event loop. Retained results consume memory until the process exits.
+- Cancellation is cooperative. Unmanaged work, descendant processes holding pipes open, or an unresponsive agent can delay completion.
