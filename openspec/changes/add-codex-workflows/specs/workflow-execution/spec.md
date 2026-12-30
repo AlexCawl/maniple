@@ -26,11 +26,30 @@ Maniple SHALL infer the caller's input type from the schema and pass only the va
 - **THEN** the caller receives a validation error and the workflow body does not run
 
 ### Requirement: Command results guide execution
-A workflow SHALL receive the exit code, stdout, and stderr of a command run in the project directory.
+`exec(command, args?)` SHALL pass arguments literally and run in the project directory, defaulting to the current working directory outside a run. It SHALL resolve with only `exitCode`, `stdout`, and `stderr`, using `null` for signal termination.
 
 #### Scenario: Failed tests
 - **WHEN** a test command exits with code 1
-- **THEN** the workflow can pass its diagnostics to a repair workflow and await its result
+- **THEN** the workflow receives code 1 and can pass both output streams to a repair workflow and await its result
+
+#### Scenario: Command cannot start
+- **WHEN** the executable is missing or cannot be started
+- **THEN** the call rejects with the launch error
+
+#### Scenario: Run cancellation
+- **WHEN** the run is cancelled during a command
+- **THEN** the command is interrupted and the call rejects with `AbortError`
+
+### Requirement: Cancellation across workflow steps
+Once cancellation is requested, Maniple SHALL prevent new commands, sessions, agent turns and nested workflow bodies from starting in that run.
+
+#### Scenario: Cancellation during input parsing
+- **WHEN** asynchronous validation completes after cancellation
+- **THEN** the workflow handler does not start
+
+#### Scenario: A workflow catches an interruption
+- **WHEN** a workflow catches `AbortError` and tries to start a new command, session, turn or nested workflow
+- **THEN** the operation rejects with `AbortError` before starting work
 
 ### Requirement: Structured agent responses
 Maniple SHALL validate the final agent response when a workflow requests structured output.

@@ -39,6 +39,29 @@ Each call returns a promise. Zod applies defaults and transforms before
 when a nested workflow has stricter validation. The callable exposes its
 name, description, and input schema through the read-only `meta` property.
 
+## Local commands
+
+`exec(command, args?)` starts a program directly. Pass arguments as separate
+strings, including paths with spaces. The working directory is the current
+run's project directory, or `process.cwd()` outside a run.
+
+```ts
+import { exec } from "maniple";
+
+const { exitCode, stdout, stderr } = await exec("git", ["status", "--short"]);
+if (exitCode === 0) {
+  console.log(stdout);
+} else {
+  console.error(stderr);
+}
+```
+
+`exec` captures stdout and stderr separately as UTF-8 strings. A nonzero
+exit code is a normal result. If a signal terminates the process, `exitCode`
+is `null`. Launch errors reject the promise. Cancellation sends `SIGTERM`
+to the direct child and escalates to `SIGKILL` after one second if needed.
+The call rejects with `AbortError` once the child closes.
+
 ## Development
 
 Use Node.js 24.12.0 or later and npm. Run these commands from the repository root.

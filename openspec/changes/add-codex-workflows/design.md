@@ -58,6 +58,18 @@ session factory, and abort signal once per top-level run using Node.js
 `AsyncLocalStorage`. Nested calls share this context without opening a
 session. Pure workflows also work outside the runtime.
 
+### Command execution
+
+Use Node.js `spawn` with an argument array and no shell. Inherit the active
+run's directory and abort signal. Check for cancellation before spawning
+and pass the signal to the child process. Without a run, use the Node.js
+process's working directory.
+
+Ignore stdin and consume both output pipes concurrently as UTF-8. Wait for
+the child to close before returning `{ exitCode, stdout, stderr }`. Leave
+the interpretation of exit codes to the workflow. Propagate launch errors
+and cancellation as rejected promises.
+
 ### Package and development tools
 
 Keep the SDK, runtime, harness adapters, and MCP integration in one npm
