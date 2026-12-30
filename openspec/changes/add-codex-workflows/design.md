@@ -2,8 +2,7 @@
 
 ## Context
 
-The repository currently contains only project guidance and OpenSpec. The
-[proposal](proposal.md) covers the first end-to-end workflow.
+The [proposal](proposal.md) covers the first end-to-end workflow.
 
 ### Codex App Server experiment
 
@@ -41,6 +40,36 @@ automatic harness selection, persistent jobs, and a hosted service.
 
 Use an in-memory run registry for the first version. This keeps the original
 chat available without a daemon. Results remain available while the server runs.
+
+### Workflow calls
+
+`workflow({ name, description, input, run })` returns a function. Its frozen
+`meta` contains the name, description, and original Zod schema. The handler
+stays in the closure so callers always go through validation. Re-export
+`z` from the SDK to let workflow authors use the same Zod dependency.
+
+The caller supplies `z.input<Schema>`. Each call awaits `parseAsync` before
+passing `z.output<Schema>` to the handler. This supports defaults, transforms,
+and asynchronous validation. Infer the result from the handler and return
+a promise for both synchronous and asynchronous handlers.
+
+Call nested workflows directly. The runtime binds the project directory,
+session factory, and abort signal once per top-level run using Node.js
+`AsyncLocalStorage`. Nested calls share this context without opening a
+session. Pure workflows also work outside the runtime.
+
+### Package and development tools
+
+Keep the SDK, runtime, harness adapters, and MCP integration in one npm
+package. Only the SDK is exported from the package root. The runtime binds
+an injected harness to an absolute project directory, so tests can substitute
+a local fake without starting Codex.
+
+Use Node.js 24.12.0 or later to run TypeScript tests with `node:test`.
+Restrict source syntax to types Node.js can erase. Use strict TypeScript
+to check sources and tests, then compile only `src/` to ESM and declarations
+under `dist/`. Keep the build separate from `npm run check`, which runs type
+checking, ESLint, Prettier, and tests without editing files.
 
 ### Codex adapter
 

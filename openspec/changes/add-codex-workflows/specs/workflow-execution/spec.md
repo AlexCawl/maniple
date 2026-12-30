@@ -6,8 +6,20 @@ Let developers use ordinary TypeScript to coordinate local commands, agents, and
 
 ## ADDED Requirements
 
+### Requirement: Callable workflows
+The SDK SHALL return a callable workflow with read-only `meta.name`, `meta.description`, and `meta.input`. Calls SHALL return a promise whose result type is inferred from the handler.
+
+#### Scenario: Nested call
+- **WHEN** an asynchronous workflow awaits a workflow with a synchronous handler
+- **THEN** it receives the inner handler's result through an ordinary function call
+- **AND** the inner handler is not exposed as a public `run` method
+
 ### Requirement: Typed workflow inputs
-Maniple SHALL validate inputs against the declared schema before running a workflow, including nested calls.
+Maniple SHALL infer the caller's input type from the schema and pass only the validated, parsed value to the handler, including on nested calls.
+
+#### Scenario: Input with a default
+- **WHEN** a caller omits a boolean field with a default of `false`
+- **THEN** the call type-checks and the handler receives `false` as a boolean
 
 #### Scenario: Missing required input
 - **WHEN** a caller omits a required field

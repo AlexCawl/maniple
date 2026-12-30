@@ -2,8 +2,8 @@
 
 ## 1. TypeScript SDK and runtime
 
-- [ ] 1.1 Set up the SDK, runtime, MCP, and adapter modules. Document and run the type check and test commands.
-- [ ] 1.2 Implement `workflow()` and nested calls. Test inferred input types and rejection of invalid input before execution.
+- [x] 1.1 Set up the SDK, runtime, MCP, and adapter modules. Document and run the type check and test commands.
+- [x] 1.2 Implement `workflow()` and nested calls. Test inferred input types and rejection of invalid input before execution.
 - [ ] 1.3 Implement `exec()`. Test the working directory, both output streams, and branching on a nonzero exit.
 - [ ] 1.4 Implement `session()` and `agent()` against a fake adapter. Test reuse, fresh calls, cleanup on error, and Zod validation of replies.
 
