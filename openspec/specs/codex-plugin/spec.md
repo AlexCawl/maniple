@@ -7,18 +7,81 @@ Let Codex authors create local Maniple workflows and use their project's MCP too
 ## Requirements
 
 ### Requirement: Workflow authoring
-The local marketplace SHALL provide a Maniple plugin with one `workflow-authoring` skill for creating, editing and checking workflows with the public SDK.
+One marketplace installation SHALL provide the `workflow-authoring` skill, its runnable TypeScript starter and everything needed to check and run that starter on a supported Codex host. Users SHALL NOT need a Maniple checkout, build, dependency installation or initialization command.
 
 #### Scenario: Install the plugin
-- **WHEN** a user installs the plugin in a clean Codex profile
-- **THEN** Codex lists the authoring skill with a runnable TypeScript starter
-- **AND** the plugin leaves its MCP server disabled until explicitly enabled
+- **WHEN** a user installs Maniple in a clean Codex profile and opens a trusted project without a package manifest or dependencies
+- **THEN** Codex lists the authoring skill and the user can ask it to create a workflow in `.agents/workflows/`
+- **AND** the skill can check its `"maniple"` imports and report type errors without running the workflow
+- **AND** setup creates no project files beyond the requested workflow sources
 
 ### Requirement: Project activation
-The plugin SHALL use the enabled project's Maniple installation and workflow directory, with read-only Codex threads and no approval prompts for those threads.
+The plugin SHALL automatically expose only the current trusted project's workflows. It SHALL preserve read-only Codex threads with approval policy `never` and respect explicit disablement.
 
 #### Scenario: Run the starter in a trusted project
-- **WHEN** a user enables the plugin server at a trusted project root with the built SDK linked and the starter installed
+- **WHEN** a trusted project contains the starter and has no Maniple dependency or project MCP configuration
 - **THEN** Codex exposes the starter's typed tool, `maniple_get_run` and `maniple_cancel_run`
 - **AND** the caller can start the starter and retrieve its result on the same connection
-- **AND** the server stays disabled in a separate project without that setting
+- **AND** opening a second trusted project uses its own catalog without another installation or configuration step
+
+#### Scenario: Untrusted, unknown or disabled project
+- **WHEN** project identity or trust cannot be confirmed, or the plugin server is explicitly disabled
+- **THEN** the plugin imports no project code and exposes no project workflows
+
+### Requirement: Bundled SDK
+Plugin workflows SHALL resolve `"maniple"` to the SDK used by the running plugin, independent of the project's dependencies.
+
+#### Scenario: Conflicting local package
+- **WHEN** a workflow and its local helper import `"maniple"` in a project containing another version
+- **THEN** both use the bundled SDK and share the active run context
+- **AND** other imports retain their usual resolution
+
+### Requirement: Workflow catalog refresh
+Authors SHALL be able to use newly created or edited workflows without reinstalling the plugin or changing project configuration.
+
+#### Scenario: First workflow in an empty project
+- **WHEN** the skill creates the first workflow or changes its input schema in a trusted project
+- **THEN** after the supported refresh, Codex lists the current tool and schema and can invoke the updated implementation
+- **AND** if a reconnect is necessary the skill explains it before disrupting active runs
+
+### Requirement: Versioned GitHub releases
+GitHub Actions SHALL publish a complete plugin from a matching `v<version>` tag to GitHub Releases without committing build outputs or publishing to an npm registry.
+
+#### Scenario: Publish a verified version
+- **WHEN** a maintainer pushes a new version tag that matches the plugin and marketplace and release checks pass
+- **THEN** the public release for that tag contains `maniple` and `maniple-<version>.tgz` as assets
+- **AND** `maniple` provides npm metadata for that version with the archive's URL on the same release and its SHA-512 integrity value
+- **AND** a prerelease version is marked as a prerelease and does not replace the latest stable release
+
+#### Scenario: Reject an invalid or repeated release
+- **WHEN** versions disagree, validation or asset upload fails, or the version is already public
+- **THEN** no new release becomes public and all previously published assets remain unchanged
+
+### Requirement: Install from a tagged GitHub marketplace
+The tagged marketplace SHALL let Codex install the exact plugin version from GitHub Release assets during `codex plugin add` using the npm CLI. No manual download, build, dependency setup or registry account SHALL be required.
+
+#### Scenario: Install once and run offline
+- **WHEN** a user registers the release tag in a clean Codex profile and installs Maniple with an empty npm cache
+- **THEN** installation retrieves the metadata and the complete plugin archive from that release without fetching packages from npmjs.org
+- **AND** the user can check and run the installed starter in a trusted project on first use without network access or npm
+
+#### Scenario: Reject a damaged download
+- **WHEN** the archive fails the integrity check in a clean profile
+- **THEN** installation fails without activating the plugin or falling back to another source
+
+### Requirement: Select the plugin release at installation
+Registering `AlexCawl/maniple` without `--ref` SHALL select the public release marked Latest on GitHub when the user runs `codex plugin add maniple@maniple`. Registering with `--ref v<version>` SHALL select only the named release, including a published prerelease.
+
+#### Scenario: Install the latest stable release
+- **GIVEN** a user registered the marketplace without a ref while `v0.2.0` was Latest
+- **WHEN** the user installs after `v0.3.0` becomes Latest and a newer `v0.4.0-rc.1` prerelease or draft exists
+- **THEN** Codex installs `0.3.0` without requiring another marketplace registration
+
+#### Scenario: Request a specific release
+- **GIVEN** `v0.3.0` is Latest
+- **WHEN** a user registers with `--ref v0.2.0` or `--ref v0.4.0-rc.1` and installs the plugin
+- **THEN** Codex installs the exact requested version even if Latest changes
+
+#### Scenario: Selected release is unavailable
+- **WHEN** the requested tag, release metadata or archive is unavailable
+- **THEN** registration or installation fails without substituting a different version
