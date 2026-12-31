@@ -9,8 +9,8 @@
       "source": {
         "source": "npm",
         "package": "maniple",
-        "version": "0.2.0",
-        "registry": "https://github.com/AlexCawl/maniple/releases/download/v0.2.0/"
+        "version": "latest",
+        "registry": "https://github.com/AlexCawl/maniple/releases/latest/download/"
       },
       "policy": {
         "installation": "AVAILABLE",

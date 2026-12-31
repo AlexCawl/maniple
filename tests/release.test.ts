@@ -6,11 +6,14 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { launchManifest } from "../scripts/package-plugin.ts";
 import {
+  checkMarketplace,
   checkRelease,
   json,
   marketplaceFile,
+  marketplaceSource,
   pluginFile,
   releaseFor,
+  stageRelease,
 } from "../scripts/release.ts";
 
 test("release tags identify exact npm versions", () => {
@@ -30,25 +33,69 @@ test("release tags identify exact npm versions", () => {
   }
 });
 
-test("the public marketplace pins the plugin and its own release", () => {
+test("the default marketplace resolves only the Latest metadata on GitHub", () => {
+  const marketplace = json(marketplaceFile);
+  const entry = marketplace.plugins[0];
+  entry.source = marketplaceSource();
+  assert.deepEqual(entry.source, {
+    source: "npm",
+    package: "maniple",
+    version: "latest",
+    registry: "https://github.com/AlexCawl/maniple/releases/latest/download/",
+  });
+  checkMarketplace(marketplace);
+  const release = releaseFor("v1.2.3");
+  assert.throws(() => checkMarketplace(marketplace, release));
+  for (const change of [
+    { version: release.version },
+    { registry: release.registry },
+  ]) {
+    entry.source = { ...marketplaceSource(), ...change };
+    assert.throws(() => checkMarketplace(marketplace));
+    assert.throws(() => checkMarketplace(marketplace, release));
+  }
+});
+
+test("a tagged marketplace pins the plugin and its own release", () => {
   const plugin = json(pluginFile);
   const tag = "v" + plugin.version;
-  const release = checkRelease(tag);
+  const pinned = json(marketplaceFile);
+  pinned.plugins[0].source = marketplaceSource(releaseFor(tag));
+  const release = checkRelease(tag, plugin, pinned);
+  assert.throws(() => checkMarketplace(pinned));
   assert.equal(
     release.registry,
     `https://github.com/AlexCawl/maniple/releases/download/${tag}/`,
   );
-  assert.throws(() => checkRelease(tag, { ...plugin, version: "9.8.7" }));
+  assert.throws(() =>
+    checkRelease(tag, { ...plugin, version: "9.8.7" }, pinned),
+  );
   for (const change of [
     { version: "9.8.7" },
     { registry: release.registry.replace(tag, "v9.8.7") },
     { package: "other" },
     { source: "local" },
   ]) {
-    const marketplace = json(marketplaceFile);
+    const marketplace = structuredClone(pinned);
     Object.assign(marketplace.plugins[0].source, change);
     assert.throws(() => checkRelease(tag, plugin, marketplace));
   }
+});
+
+test("staging the checkout yields an exact pin without changing the source", () => {
+  const plugin = json(pluginFile);
+  const tag = "v" + plugin.version;
+  const checkout = json(marketplaceFile);
+  const { marketplace, release } = stageRelease(tag, plugin, checkout);
+  assert.deepEqual(checkout, json(marketplaceFile));
+  assert.deepEqual(checkRelease(tag, plugin, marketplace), release);
+  assert.deepEqual(
+    stageRelease(tag, plugin, marketplace).marketplace,
+    marketplace,
+  );
+  const mixed = structuredClone(marketplace);
+  mixed.plugins[0].source.version = "latest";
+  assert.throws(() => stageRelease(tag, plugin, mixed));
 });
 
 test("each launcher executes only its installed server and forwards plugin flags", () => {

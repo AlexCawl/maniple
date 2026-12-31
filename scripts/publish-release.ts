@@ -6,11 +6,10 @@ import {
   checkRelease,
   metadata,
   releaseDir,
-  releaseFor,
+  type Release,
   repository,
 } from "./release.ts";
 
-type Release = ReturnType<typeof releaseFor>;
 type Asset = { name: string; bytes: Buffer; digest: string };
 type GitRef = { object: { type: string; sha: string } };
 type GitHubRelease = {

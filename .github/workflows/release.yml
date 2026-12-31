@@ -40,7 +40,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run check
-          npm run build:release -- "$GITHUB_REF_NAME"
+          npm run build:release -- "$GITHUB_REF_NAME" --require-pin
       - name: Test local and release installations
         run: |
           node --test tests/plugin.integration.ts

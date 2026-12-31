@@ -15,6 +15,7 @@
     "build": "tsc -p tsconfig.build.json",
     "build:plugin": "node scripts/package-plugin.ts",
     "build:release": "node scripts/package-release.ts",
+    "tag:release": "node scripts/tag-release.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",
     "test:plugin": "npm run build:plugin && node --test tests/plugin.integration.ts",

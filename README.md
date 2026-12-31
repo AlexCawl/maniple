@@ -9,21 +9,33 @@ See [VISION.md](VISION.md) for the project goals.
 
 Use Node.js 24.12.0 or later, Git with SHA-256 support, npm and Codex CLI
 on `PATH`. The release tests use Codex CLI 0.180.0 and npm 11.21.3 on
-macOS. Pick a published tag from [GitHub Releases](https://github.com/AlexCawl/maniple/releases)
-and use that tag in place of `v0.2.0` below. For an unreleased checkout,
-use the [local marketplace](#package-the-codex-plugin).
+macOS. To install the [latest stable release](https://github.com/AlexCawl/maniple/releases/latest),
+run these commands once per Codex profile.
+
+```sh
+codex plugin marketplace add AlexCawl/maniple
+codex plugin add maniple@maniple
+```
+
+The first command registers the marketplace. The second selects GitHub
+Latest at installation time, excluding drafts and prereleases. Publishing
+a new version leaves existing installations unchanged.
+
+To pin a specific version, use the following commands instead. Replace
+`v0.2.0` with any [published release tag](https://github.com/AlexCawl/maniple/releases),
+including a prerelease.
 
 ```sh
 codex plugin marketplace add AlexCawl/maniple --ref v0.2.0
 codex plugin add maniple@maniple
 ```
 
-The first command registers the tagged marketplace once per profile.
-The second uses npm to fetch metadata and the verified package directly
-from that GitHub Release. It installs the server, SDK, dependencies, type checker and
+Both paths use npm to fetch metadata and the verified package directly
+from GitHub Releases. Codex installs the server, SDK, dependencies, type checker and
 [workflow-authoring skill](plugins/maniple/skills/workflow-authoring/SKILL.md).
 You need no registry account or project setup. The starter can run offline
 after installation. Agent calls still need access to the configured model.
+For an unreleased checkout, use the [local marketplace](#package-the-codex-plugin).
 
 **Review workflow imports before trusting a project.** Discovery executes
 module code on the host. The plugin requests read-only Codex threads with
@@ -86,15 +98,19 @@ codex plugin remove maniple@maniple-local
 codex plugin marketplace remove maniple-local
 ```
 
-The tag pins the version. To upgrade or roll back, finish active runs,
-remove the current registration, then repeat installation with the chosen
-release tag. To return to a local archive, use `maniple@maniple-local`
-in project overrides and `maniple-local` in the checker cache path.
+To switch between the default and a pin, upgrade, or roll back, finish
+active runs and remove the current registration. This also applies if
+you registered the marketplace before it used GitHub Latest.
 
 ```sh
 codex plugin remove maniple@maniple
 codex plugin marketplace remove maniple
 ```
+
+Repeat [installation](#install-the-codex-plugin) without `--ref` for the
+latest stable release or with `--ref` for a specific tag. To return to a
+local archive, use `maniple@maniple-local` in project overrides and
+`maniple-local` in the checker cache path.
 
 ## Try the example
 
@@ -417,7 +433,7 @@ codex plugin add maniple@maniple-local
 ```
 
 To prepare GitHub assets locally, run `npm run build:release -- v0.2.0`
-with the tag matching the plugin and marketplace versions. This also builds
+with the tag matching the plugin version. This also builds
 the local marketplace. The two files under `dist/release/` are the plugin
 package `maniple-0.2.0.tgz` and the static npm metadata file `maniple`.
 The build checks the packed files and computes SHA-512 from the final
@@ -431,15 +447,20 @@ runs the plugin tests offline with npm blocked. Use macOS with
 
 ### Publish a Codex plugin release
 
-1. Choose a version such as `0.2.0` or `0.3.0-rc.1`. Update the plugin
-   manifest, the version and registry URL in `.agents/plugins/marketplace.json`,
-   and the version reported by `src/mcp/server.ts`. Check the README examples.
-2. Run `npm ci`, `npm run check`, `npm run build:release -- v0.2.0`,
+1. Choose an unused version such as `0.3.0` or `0.3.0-rc.1`. Update the
+   plugin manifest and the version reported by `src/mcp/server.ts`.
+   Keep `.agents/plugins/marketplace.json` on `main` set to `latest`.
+2. Run `npm ci`, `npm run check`, `npm run build:release -- v0.3.0`,
    `node --test tests/plugin.integration.ts` and `npm run test:release`
    with the selected tag. Commit the reviewed sources and manifests.
    Keep `dist/` out of Git.
-3. On the reviewed commit, run `git tag v0.2.0` and
-   `git push origin refs/tags/v0.2.0`, substituting the chosen tag.
+3. From the reviewed commit, run `npm run tag:release -- v0.3.0` with
+   your chosen tag. The command creates a local tag on a child commit
+   that pins only the marketplace to this release. It uses a temporary
+   detached worktree and ignores uncommitted changes. Inspect the result
+   with `git diff HEAD v0.3.0`. Release builds and publication reject
+   tags whose marketplace still points to Latest.
+4. Push the prepared tag with `git push origin refs/tags/v0.3.0`.
    [Release Codex plugin](.github/workflows/release.yml) validates the
    tagged commit and tests both installations. Only the publishing job
    can write releases. It compares both asset digests with the tested

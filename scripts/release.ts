@@ -37,6 +37,30 @@ export function releaseFor(tag: string) {
   };
 }
 
+export type Release = ReturnType<typeof releaseFor>;
+
+export function marketplaceSource(release?: Release) {
+  return {
+    source: "npm",
+    package: "maniple",
+    version: release?.version ?? "latest",
+    registry:
+      release?.registry ??
+      `https://github.com/${repository}/releases/latest/download/`,
+  };
+}
+
+export function checkMarketplace(
+  marketplace = json(marketplaceFile),
+  release?: Release,
+) {
+  assert.equal(marketplace.name, "maniple");
+  assert.equal(marketplace.plugins.length, 1);
+  const [entry] = marketplace.plugins;
+  assert.equal(entry.name, "maniple");
+  assert.deepEqual(entry.source, marketplaceSource(release));
+}
+
 export function checkRelease(
   tag: string,
   plugin = json(pluginFile),
@@ -49,21 +73,32 @@ export function checkRelease(
     release.version,
     "Tag must match plugin version",
   );
-  assert.equal(marketplace.name, "maniple");
-  assert.equal(marketplace.plugins.length, 1);
-  const [entry] = marketplace.plugins;
-  assert.equal(entry.name, plugin.name);
-  assert.deepEqual(entry.source, {
-    source: "npm",
-    package: plugin.name,
-    version: release.version,
-    registry: release.registry,
-  });
+  assert.notEqual(
+    marketplace.plugins[0]?.source?.version,
+    "latest",
+    "Release tag must pin the marketplace. Prepare it with npm run tag:release.",
+  );
+  checkMarketplace(marketplace, release);
   return release;
 }
 
+// Local builds run on main or from a tagged checkout. Only stage a copy.
+export function stageRelease(
+  tag: string,
+  plugin = json(pluginFile),
+  marketplace = json(marketplaceFile),
+) {
+  const pinned = structuredClone(marketplace);
+  const [entry] = pinned.plugins;
+  if (entry.source.version === "latest") {
+    checkMarketplace(marketplace);
+    entry.source = marketplaceSource(releaseFor(tag));
+  }
+  return { release: checkRelease(tag, plugin, pinned), marketplace: pinned };
+}
+
 export function metadata(
-  { version, registry, archive }: ReturnType<typeof releaseFor>,
+  { version, registry, archive }: Release,
   bytes: Buffer,
 ) {
   const name = "maniple";

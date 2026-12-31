@@ -12,9 +12,17 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { buildPlugin, launchManifest } from "./package-plugin.ts";
-import { checkRelease, json, metadata, releaseDir } from "./release.ts";
+import {
+  checkRelease,
+  json,
+  metadata,
+  releaseDir,
+  stageRelease,
+} from "./release.ts";
 
-const release = checkRelease(process.argv[2]);
+const [tag, ...options] = process.argv.slice(2);
+if (options.length) assert.deepEqual(options, ["--require-pin"]);
+const release = options.length ? checkRelease(tag) : stageRelease(tag).release;
 const local = buildPlugin();
 using temp = mkdtempDisposableSync("dist/pack-");
 const plugin = join(temp.path, "plugin");
