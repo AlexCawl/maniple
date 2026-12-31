@@ -60,7 +60,7 @@ export function createServerFactory(
   tools.push(toTool(getRun), toTool(cancelRun));
   return () => {
     const server = new Server(
-      { name: "maniple", version: "0.2.0" },
+      { name: "maniple", version: "0.2.1" },
       { capabilities: { tools: {} } },
     );
     server.setRequestHandler("tools/list", () => ({ tools }));

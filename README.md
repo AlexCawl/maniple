@@ -57,7 +57,7 @@ project configuration. For a direct check, substitute the installed version
 and workflow path as needed.
 
 ```sh
-plugin="${CODEX_HOME:-$HOME/.codex}/plugins/cache/maniple/maniple/0.2.0"
+plugin="${CODEX_HOME:-$HOME/.codex}/plugins/cache/maniple/maniple/0.2.1"
 node "$plugin/dist/plugin/check.js" .agents/workflows/issue-key.ts
 ```
 
@@ -428,14 +428,14 @@ To install this local build, keep the unpacked directory as the marketplace
 source. Run these commands from the checkout.
 
 ```sh
-codex plugin marketplace add "$PWD/dist/maniple-0.2.0"
+codex plugin marketplace add "$PWD/dist/maniple-0.2.1"
 codex plugin add maniple@maniple-local
 ```
 
-To prepare GitHub assets locally, run `npm run build:release -- v0.2.0`
+To prepare GitHub assets locally, run `npm run build:release -- v0.2.1`
 with the tag matching the plugin version. This also builds
 the local marketplace. The two files under `dist/release/` are the plugin
-package `maniple-0.2.0.tgz` and the static npm metadata file `maniple`.
+package `maniple-0.2.1.tgz` and the static npm metadata file `maniple`.
 The build checks the packed files and computes SHA-512 from the final
 archive. It publishes nothing.
 
@@ -481,7 +481,7 @@ mkdir "$profile/codex"
 (
   cd "$profile" || exit 1
   env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" GIT_TERMINAL_PROMPT=0 \
-    codex plugin marketplace add AlexCawl/maniple --ref v0.2.0 &&
+    codex plugin marketplace add AlexCawl/maniple --ref v0.2.1 &&
   env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" \
     codex plugin add maniple@maniple
 ) &&
