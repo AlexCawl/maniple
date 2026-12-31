@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import manifest from "#plugin" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "..");
@@ -24,7 +24,6 @@ const releaseProfile = process.env.MANIPLE_TEST_RELEASE_PROFILE;
 const plugin = releaseProfile ? "maniple@maniple" : "maniple@maniple-local";
 const { version } = manifest;
 const release = `maniple-${version}`;
-const controls = ["maniple_cancel_run", "maniple_get_run"];
 
 function write(file: string, content: string) {
   mkdirSync(dirname(file), { recursive: true });
@@ -159,16 +158,13 @@ function app({ base, env }: ReturnType<typeof install>) {
       }
       const server = await status();
       assert.ok(!server.toolsError, server.toolsError + "\n" + diagnostics);
-      async function invoke(tool: string, args: object) {
-        return request("mcpServer/tool/call", {
+      async function call(tool: string, args: object) {
+        const result = await request("mcpServer/tool/call", {
           threadId,
           server: "maniple",
           tool,
           arguments: args,
         });
-      }
-      async function call(tool: string, args: object) {
-        const result = await invoke(tool, args);
         assert.ok(!result.isError, JSON.stringify(result.content));
         return result.structuredContent;
       }
@@ -176,18 +172,6 @@ function app({ base, env }: ReturnType<typeof install>) {
         server,
         status,
         call,
-        invoke,
-        async result(t: TestContext, runId: string) {
-          return t.waitFor(
-            async () => {
-              const state = await call("maniple_get_run", { runId });
-              assert.notEqual(state.status, "running");
-              assert.notEqual(state.status, "cancelling");
-              return state;
-            },
-            { interval: 40, timeout: 15_000 },
-          );
-        },
         async [Symbol.asyncDispose]() {
           await request("thread/unsubscribe", { threadId });
         },
@@ -238,9 +222,10 @@ cwd = ${JSON.stringify(empty.cwd)}
     `,
       );
     }
-    const { transport } = installed.codex(empty.cwd, "mcp", "get", "maniple");
-    assert.deepEqual(transport.env_vars, ["CODEX_HOME"]);
-    assert.equal(transport.args.at(-1), "--codex-plugin");
+    const config = installed.codex(empty.cwd, "mcp", "get", "maniple");
+    assert.equal(config.tool_timeout_sec, 3600);
+    assert.deepEqual(config.transport.env_vars, ["CODEX_HOME"]);
+    assert.equal(config.transport.args.at(-1), "--codex-plugin");
     await using client = app(installed);
     await client.initialize();
     for (const project of projects) {
@@ -251,10 +236,7 @@ cwd = ${JSON.stringify(empty.cwd)}
         server.runtimeStatus,
         project === disabled ? "disabled" : "connected",
       );
-      assert.deepEqual(
-        Object.keys(server.tools).sort(),
-        project === disabled ? [] : controls,
-      );
+      assert.deepEqual(Object.keys(server.tools), []);
       assert.equal(existsSync(join(project.cwd, "imported")), false);
     }
   },
@@ -263,7 +245,7 @@ cwd = ${JSON.stringify(empty.cwd)}
 test(
   "the workflow and helper share the installed SDK and Codex profile",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const project = installed.project("project #1");
@@ -299,16 +281,12 @@ test(
     await using client = app(installed);
     await client.initialize();
     await using connection = await client.open(project.cwd);
-    const { runId } = await connection.call("details", { tag: "run" });
-    const result = await connection.result(t, runId);
+    const result = await connection.call("details", { tag: "run" });
     assert.deepEqual(result, {
-      status: "completed",
-      result: {
-        tag: "run",
-        value: "local",
-        home: installed.home,
-        cwd: project.cwd,
-      },
+      tag: "run",
+      value: "local",
+      home: installed.home,
+      cwd: project.cwd,
     });
   },
 );
@@ -352,16 +330,16 @@ test(
 );
 
 test(
-  "a new Codex thread refreshes schema and handler together while the original run stays reachable",
+  "a new Codex thread refreshes schema and handler while the original thread keeps its catalog",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const { cwd, workflows } = installed.project("editing");
     await using client = app(installed);
     await client.initialize();
     await using empty = await client.open(cwd);
-    assert.deepEqual(Object.keys(empty.server.tools).sort(), controls);
+    assert.deepEqual(Object.keys(empty.server.tools), []);
 
     const file = join(workflows, "revision.ts");
     write(
@@ -370,29 +348,16 @@ test(
     import { workflow, z } from "maniple";
     export default workflow({
       name: "revision", description: "First version",
-      input: z.strictObject({ hold: z.boolean() }),
-      run: ({ hold }) => {
-        if (hold) return gate.promise;
-        gate.resolve("released");
-        return "original";
-      },
+      input: z.strictObject({ original: z.string() }),
+      run: ({ original }) => original,
     });
-    const gate = Promise.withResolvers<string>();
   `,
     );
-    assert.deepEqual(
-      Object.keys((await empty.status()).tools).sort(),
-      controls,
-    );
+    assert.deepEqual(Object.keys((await empty.status()).tools), []);
     await using first = await client.open(cwd);
     assert.deepEqual(first.server.tools.revision.inputSchema.required, [
-      "hold",
+      "original",
     ]);
-    const pending = await first.call("revision", { hold: true });
-    assert.equal(
-      (await first.call("maniple_get_run", pending)).status,
-      "running",
-    );
     write(
       file,
       `
@@ -408,27 +373,15 @@ test(
     assert.deepEqual(second.server.tools.revision.inputSchema.required, [
       "value",
     ]);
-    const updated = await second.call("revision", { value: "updated" });
-    assert.deepEqual(await second.result(t, updated.runId), {
-      status: "completed",
+    assert.deepEqual(await second.call("revision", { value: "updated" }), {
       result: "UPDATED",
     });
-    assert.equal(
-      (await second.invoke("maniple_get_run", pending)).isError,
-      true,
-    );
     assert.deepEqual(
       (await first.status()).tools.revision.inputSchema.required,
-      ["hold"],
+      ["original"],
     );
-    const original = await first.call("revision", { hold: false });
-    assert.deepEqual(await first.result(t, original.runId), {
-      status: "completed",
+    assert.deepEqual(await first.call("revision", { original: "original" }), {
       result: "original",
-    });
-    assert.deepEqual(await first.result(t, pending.runId), {
-      status: "completed",
-      result: "released",
     });
   },
 );
@@ -436,7 +389,7 @@ test(
 test(
   "one installation runs the installed starter in two clean trusted projects",
   { timeout: 60_000 },
-  async (t) => {
+  async () => {
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const first = installed.project("first");
@@ -473,14 +426,10 @@ test(
     {
       await using a = await client.open(first.cwd);
       await using b = await client.open(second.cwd);
-      assert.deepEqual(Object.keys(a.server.tools).sort(), [
-        "issue_key",
-        ...controls,
-      ]);
+      assert.deepEqual(Object.keys(a.server.tools).sort(), ["issue_key"]);
       assert.deepEqual(Object.keys(b.server.tools).sort(), [
         "extra",
         "issue_key",
-        ...controls,
       ]);
       for (const { server } of [a, b]) {
         assert.equal(server.pluginId, plugin);
@@ -493,19 +442,14 @@ test(
           },
         });
       }
-      const runA = await a.call("issue_key", { number: 42 });
-      const runB = await b.call("issue_key", { project: "API", number: 7 });
-      assert.ok(runA.runId && runB.runId);
-      assert.deepEqual(await a.result(t, runA.runId), {
-        status: "completed",
-        result: { key: "BUG-42" },
+      assert.deepEqual(await a.call("issue_key", { number: 42 }), {
+        key: "BUG-42",
       });
-      assert.deepEqual(await b.result(t, runB.runId), {
-        status: "completed",
-        result: { key: "API-7" },
-      });
-      assert.equal((await a.invoke("maniple_get_run", runB)).isError, true);
-      assert.equal((await b.invoke("maniple_get_run", runA)).isError, true);
+      assert.deepEqual(
+        await b.call("issue_key", { project: "API", number: 7 }),
+        { key: "API-7" },
+      );
+      assert.deepEqual(await b.call("extra", {}), { result: true });
     }
     assert.deepEqual([snapshot(first.cwd), snapshot(second.cwd)], before);
   },

@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { text } from "node:stream/consumers";
 import {
+  checkActive,
   currentRun,
   currentSignal,
   trackOperation,
-} from "../runtime/runtime.ts";
+} from "../runtime/scope.ts";
 import { deadline, type TimeoutOptions } from "../runtime/timeout.ts";
 
 export interface ExecResult {
@@ -18,6 +19,7 @@ export async function exec(
   args: readonly string[] = [],
   options: TimeoutOptions = {},
 ): Promise<ExecResult> {
+  checkActive();
   const run = currentRun();
   using limit = deadline(
     `Command "${command}"`,

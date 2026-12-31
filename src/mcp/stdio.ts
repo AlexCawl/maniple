@@ -7,7 +7,6 @@ import {
 } from "@modelcontextprotocol/server/stdio";
 import { createCodexHarness } from "../harnesses/codex/codex.ts";
 import { discoverPluginWorkflows } from "../plugin/discovery.ts";
-import { createRunRegistry } from "../runtime/runs.ts";
 import { createRuntime } from "../runtime/runtime.ts";
 import { discoverWorkflows } from "./discovery.ts";
 import { createServerFactory } from "./server.ts";
@@ -24,8 +23,8 @@ const workflows = plugin
   ? await discoverPluginWorkflows(cwd)
   : await discoverWorkflows(cwd);
 await using harness = createCodexHarness();
-const runs = createRunRegistry(createRuntime({ cwd, harness }));
-const createServer = createServerFactory(workflows, runs);
+const runtime = createRuntime({ cwd, harness });
+const createServer = createServerFactory(workflows, runtime);
 if (plugin) {
   // Codex pools stateless servers across threads. Use a session per catalog.
   const server = createServer();

@@ -53,12 +53,17 @@ The Codex integration SHALL use the local sign-in and project configuration with
 - **THEN** the adapter omits both `sandbox` and `approvalPolicy` from the thread request
 
 ### Requirement: Codex session startup
-The Codex adapter SHALL start one local App Server on first use per project runtime and open a fresh ephemeral thread for each session.
+The Codex adapter SHALL share one live local App Server per project runtime, start it on demand, and open a fresh ephemeral thread for each session.
 
 #### Scenario: Concurrent first sessions
 - **WHEN** two sessions open concurrently in the same project runtime
 - **THEN** both wait for the same initialization to finish
 - **AND** each receives its own empty thread in the project directory
+
+#### Scenario: Fresh session after disconnection
+- **WHEN** a new session opens after the server exits or fails to initialize
+- **THEN** it starts a replacement server shared by concurrent new sessions
+- **AND** earlier conversations stay disconnected and their prompts are never replayed
 
 ### Requirement: Codex turn results
 The adapter SHALL return only the final reply for the requested thread and turn after successful completion. A failed, interrupted, or unanswered turn SHALL reject the call.
@@ -99,3 +104,14 @@ The adapter SHALL decline unsupported approval requests without granting additio
 #### Scenario: Command needs approval
 - **WHEN** Codex requests approval to execute a command
 - **THEN** the adapter declines the command and continues waiting for the turn's outcome
+
+### Requirement: Agent error reporting
+A one-shot call SHALL preserve its original error if cleanup also fails.
+
+#### Scenario: Call and cleanup fail
+- **WHEN** session startup or the turn fails and releasing the thread also fails
+- **THEN** the caller receives the original failure
+
+#### Scenario: Only cleanup fails
+- **WHEN** the turn succeeds but closing its session fails
+- **THEN** the caller receives the close failure

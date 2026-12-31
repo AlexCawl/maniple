@@ -20,8 +20,8 @@ unless the requested change requires otherwise.
 - Default-export one `workflow({ name, description, input, run })` per file.
   Import SDK functions and `z` from `"maniple"`. Use ESM, erasable TypeScript
   and explicit `.ts` extensions for local imports.
-- Pick a unique name matching `^[A-Za-z0-9._-]{1,128}$`. Reserve
-  `maniple_get_run` and `maniple_cancel_run`. Describe when to call the tool.
+- Pick a unique name matching `^[A-Za-z0-9._-]{1,128}$`.
+  Describe when to call the tool.
 - Use a Zod object representable as JSON Schema. Defaults and transforms
   apply before `run`. Return JSON data. Throw an error for a failed run.
 - Keep side effects inside `run`. Discovery imports every workflow at startup.
@@ -63,9 +63,8 @@ bounded retries and parallelism in TypeScript.
    host permissions. Agents use local Codex settings and may edit files
    even when the calling chat is read-only.
 3. After creating or editing a workflow, tell the user to open a new Codex
-   chat at the same root. The current chat keeps its original tools. Keep it
-   open to finish or cancel existing runs. A new connection cannot look up
-   their IDs and restarting the server discards them.
+   chat at the same root. The current chat keeps its original tools. Finish
+   pending calls before closing it. Restarting the server can interrupt them.
 4. In the new chat check the published name and schema. If execution is in
-   scope, use a representative input and poll `maniple_get_run({ runId })`
-   on the same connection until terminal. Report any unverified steps.
+   scope, call the tool once with a representative input and read its result
+   or error directly. Report any unverified steps.

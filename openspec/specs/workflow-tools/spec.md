@@ -20,7 +20,7 @@ Maniple SHALL expose each discovered workflow as a distinct MCP tool with its de
 
 #### Scenario: No workflows
 - **WHEN** the workflow directory is absent or empty
-- **THEN** the server lists only built-in run management tools
+- **THEN** the server lists no tools
 
 #### Scenario: Invalid catalog
 - **WHEN** a module fails to load, has an invalid default export, or lacks a JSON-compatible object input schema
@@ -32,43 +32,35 @@ Maniple SHALL expose each discovered workflow as a distinct MCP tool with its de
 
 #### Scenario: Reserved names
 - **WHEN** a workflow declares `maniple_get_run` or `maniple_cancel_run`
-- **THEN** startup fails with the reserved name
+- **THEN** the name is available like any other workflow name
 
-### Requirement: Background runs
-Each workflow tool call SHALL return a unique `runId` immediately. `maniple_get_run` SHALL return the current state by ID for the lifetime of the server process.
+### Requirement: Direct workflow calls
+A tool call SHALL return the workflow's JSON result in structured content and matching JSON text. Objects pass through. Other values use a `result` field, with a missing return mapped to null.
 
-#### Scenario: Pending run
-- **WHEN** a workflow waits for an external event
-- **THEN** the client can retrieve `running` by ID before the event occurs
-
-#### Scenario: Concurrent runs
-- **WHEN** two invocations of the same workflow finish in reverse order
-- **THEN** repeated lookups of each ID return `completed` and that run's JSON result
-
-#### Scenario: Validated agent reply
-- **WHEN** a workflow returns a structured Codex reply that passes its output schema
-- **THEN** lookup returns the parsed JSON value as the completed result
+#### Scenario: Concurrent responses
+- **WHEN** two calls finish in reverse order
+- **THEN** each caller receives its own result on the original request
 
 #### Scenario: Workflow failure
-- **WHEN** input validation fails, the workflow throws, or its result is not a JSON value
-- **THEN** lookup succeeds with `failed` and the run's error message
-
-#### Scenario: Invalid run ID
-- **WHEN** a lookup or cancellation request omits the ID or names an unknown run
-- **THEN** the tool returns an error
+- **WHEN** validation, execution, timeout, cleanup or JSON conversion fails
+- **THEN** the call returns a tool error with the failure message
+- **AND** if disposal suppresses an earlier error, the earlier message appears first
 
 ### Requirement: Run cancellation
-`maniple_cancel_run` SHALL return `cancelling` immediately for an active run and affect only that run. Lookup SHALL report `cancelled` once the workflow has settled, its commands have stopped and its sessions have closed.
+MCP cancellation SHALL interrupt the selected request's commands and agent turns. It SHALL prevent further SDK work and late success for that request.
 
 #### Scenario: Concurrent runs
-- **WHEN** the caller cancels one of two runs with active commands and agent turns
-- **THEN** Maniple interrupts all active commands and turns of the selected run
-- **AND** the other run can finish normally
+- **WHEN** a client cancels one pending tool call
+- **THEN** its resources are released and other calls can complete normally
 
 #### Scenario: Cancellation during an agent turn
-- **WHEN** an agent replies successfully after cancellation was accepted
-- **THEN** the late reply cannot resume the workflow or replace its cancelled outcome
+- **WHEN** a turn replies after its request was cancelled
+- **THEN** the reply cannot resume that workflow
+
+#### Scenario: Stalled user code
+- **WHEN** a client cancels while a handler or output validator awaits an unresolved promise
+- **THEN** Maniple begins releasing the run's sessions without waiting for that promise
 
 #### Scenario: Repeated cancellation
-- **WHEN** the caller cancels a cancelling or finished run
-- **THEN** the tool returns the current state without repeating interruption or changing the outcome
+- **WHEN** a client cancels the same request twice
+- **THEN** the adapter receives at most one interruption for the active turn

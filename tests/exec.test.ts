@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { exec, type ExecResult, workflow, z } from "../src/index.ts";
-import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
 const runtime = createRuntime({
@@ -89,14 +88,40 @@ test("aborting a run interrupts its command and prevents later launches", async 
   );
 });
 
+test("a failed run stops its parallel command before reporting failure", async (t) => {
+  using dir = mkdtempDisposableSync(join(tmpdir(), "maniple exec "));
+  const ready = join(dir.path, "pid");
+  const failure = Promise.withResolvers<never>();
+  const running = runtime.run(
+    async () =>
+      Promise.all([
+        exec(process.execPath, [
+          "-e",
+          'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 5000)',
+          ready,
+        ]),
+        failure.promise,
+      ]),
+    {},
+  );
+  const child = await t.waitFor(() => {
+    const pid = Number(readFileSync(ready, "utf8"));
+    assert.ok(pid > 0);
+    return pid;
+  });
+  failure.reject(new Error("Review failed"));
+  await assert.rejects(running, /Review failed/);
+  assert.throws(() => process.kill(child, 0), { code: "ESRCH" });
+});
+
 test(
   "cancellation waits for a parallel child that ignores SIGTERM",
   { skip: process.platform === "win32" },
   async (t) => {
     using dir = mkdtempDisposableSync(join(tmpdir(), "maniple exec "));
     const ready = join(dir.path, "pid");
-    const runs = createRunRegistry(runtime);
-    const id = runs.start(
+    const controller = new AbortController();
+    const running = runtime.run(
       async () =>
         Promise.all([
           exec(process.execPath, ["-e", "setTimeout(() => {}, 5000)"]),
@@ -111,17 +136,15 @@ test(
           ]),
         ]),
       {},
+      controller.signal,
     );
     const pid = await t.waitFor(() => {
       const value = Number(readFileSync(ready, "utf8"));
       assert.ok(value > 0);
       return value;
     });
-    runs.cancel(id);
-    await t.waitFor(
-      () => assert.deepEqual(runs.get(id), { status: "cancelled" }),
-      { timeout: 3000 },
-    );
+    controller.abort();
+    await assert.rejects(running, { name: "AbortError" });
     assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   },
 );

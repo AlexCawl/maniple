@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { HarnessTurn } from "../harness.ts";
 import type { CodexClient, CodexEvent } from "./client.ts";
 
 const agentMessage = z.object({
@@ -12,20 +13,12 @@ const outcome = z.object({
   error: z.object({ message: z.string() }).nullish(),
 });
 
-export interface CodexTurn {
-  readonly result: Promise<string>;
-  interrupt(): Promise<void>;
-}
-
 export function startTurn(
   client: CodexClient,
   threadId: string,
   prompt: string,
-  output?: z.ZodType,
-): CodexTurn {
-  const outputSchema = output
-    ? z.toJSONSchema(output, { io: "input" })
-    : undefined;
+  outputSchema?: object,
+): HarnessTurn {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
   const early: CodexEvent[] = [];
   let turnId: string | undefined;

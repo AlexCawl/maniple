@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import manifest from "#plugin" with { type: "json" };
 import { Client, ProtocolErrorCode } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -58,10 +58,14 @@ async function connect(
   await client.connect(transport);
   assert.equal(client.getServerVersion()?.version, manifest.version);
 
-  async function call(name: string, args?: Record<string, unknown>) {
+  async function call(
+    name: string,
+    args?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
     const result = await client.callTool(
       { name, arguments: args },
-      { timeout: 3000 },
+      { timeout: 3000, signal },
     );
     assert.ok(!result.isError, JSON.stringify(result.content));
     assert.deepEqual(result.content, [
@@ -70,28 +74,25 @@ async function connect(
     return result.structuredContent;
   }
 
-  const get = (runId: string) => call("maniple_get_run", { runId });
+  async function failure(name: string, args?: Record<string, unknown>) {
+    const result = await client.callTool(
+      { name, arguments: args },
+      { timeout: 3000 },
+    );
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [
+      { type: "text", text: JSON.stringify(result.structuredContent) },
+    ]);
+    return z.strictObject({ error: z.string() }).parse(result.structuredContent)
+      .error;
+  }
+
   return {
     client,
+    call,
+    failure,
     get diagnostics() {
       return diagnostics;
-    },
-    async start(name: string, args?: Record<string, unknown>) {
-      const ack = await call(name, args);
-      return z.strictObject({ runId: z.uuidv4() }).parse(ack).runId;
-    },
-    get,
-    cancel: (runId: string) => call("maniple_cancel_run", { runId }),
-    async waitForResult(t: TestContext, runId: string) {
-      return t.waitFor(
-        async () => {
-          const state = await get(runId);
-          assert.notDeepEqual(state, { status: "running" });
-          assert.notDeepEqual(state, { status: "cancelling" });
-          return state;
-        },
-        { interval: 10, timeout: 3000 },
-      );
     },
     [Symbol.asyncDispose]: () => client.close(),
   };
@@ -131,22 +132,13 @@ test("one stdio server lists both workflows with their original input schemas", 
   const { client } = mcp;
   const { tools } = await client.listTools();
   assert.deepEqual(
-    tools.slice(0, 2).map(({ name, description }) => [name, description]),
+    tools.map(({ name, description }) => [name, description]),
     [
       ["review", "Review changes"],
       ["fix", "Fix an issue"],
     ],
   );
-  assert.deepEqual(
-    tools.slice(2).map(({ name }) => name),
-    ["maniple_get_run", "maniple_cancel_run"],
-  );
-  const [review, fix, lookup, cancel] = tools.map((tool) => tool.inputSchema);
-  assert.deepEqual(cancel, lookup);
-  assert.deepEqual(lookup.required, ["runId"]);
-  assert.partialDeepStrictEqual(lookup.properties, {
-    runId: { type: "string" },
-  });
+  const [review, fix] = tools.map((tool) => tool.inputSchema);
   assert.equal(review.type, "object");
   assert.deepEqual(review.required, ["issue"]);
   assert.deepEqual(review.properties, {
@@ -164,7 +156,7 @@ test("one stdio server lists both workflows with their original input schemas", 
   assert.equal(mcp.diagnostics.split("Loading review").length - 1, 1);
 });
 
-test("MCP acknowledges a blocked workflow and tracks runs finishing in reverse order", async (t) => {
+test("MCP delivers each workflow result on its original request", async () => {
   using dir = project();
   dir.write(
     "work.ts",
@@ -180,33 +172,21 @@ test("MCP acknowledges a blocked workflow and tracks runs finishing in reverse o
           gate.resolve();
           return;
         }
+        if (issue === 4) return [issue];
         return { next: issue + 1 };
       },
     });
   `,
   );
   await using mcp = await connect(dir.cwd);
-  const first = await mcp.start("work", { issue: "1" });
-  assert.deepEqual(await mcp.get(first), { status: "running" });
-  const second = await mcp.start("work", { issue: "2" });
-  assert.notEqual(first, second);
-  const secondResult = { status: "completed", result: { next: 3 } };
-  assert.deepEqual(await mcp.waitForResult(t, second), secondResult);
-  assert.deepEqual(await mcp.get(first), { status: "running" });
-
-  const release = await mcp.start("work", { issue: "3" });
-  assert.deepEqual(await mcp.waitForResult(t, release), {
-    status: "completed",
-    result: null,
-  });
-  assert.deepEqual(await mcp.waitForResult(t, first), {
-    status: "completed",
-    result: { next: 2 },
-  });
-  assert.deepEqual(await mcp.get(second), secondResult);
+  const first = mcp.call("work", { issue: "1" });
+  assert.deepEqual(await mcp.call("work", { issue: "2" }), { next: 3 });
+  assert.deepEqual(await mcp.call("work", { issue: "3" }), { result: null });
+  assert.deepEqual(await first, { next: 2 });
+  assert.deepEqual(await mcp.call("work", { issue: "4" }), { result: [4] });
 });
 
-test("validation, execution and non-JSON results fail only their own runs", async (t) => {
+test("validation, execution and non-JSON results fail only their own requests", async () => {
   using dir = project();
   dir.write(
     "check.ts",
@@ -227,36 +207,23 @@ test("validation, execution and non-JSON results fail only their own runs", asyn
   `,
   );
   await using mcp = await connect(dir.cwd);
-  const missing = await mcp.start("check");
-  assert.match(
-    z
-      .strictObject({ status: z.literal("failed"), error: z.string() })
-      .parse(await mcp.waitForResult(t, missing)).error,
-    /issue/,
+  assert.match(await mcp.failure("check"), /issue/);
+  assert.equal(
+    await mcp.failure("check", { issue: "broken" }),
+    "Review failed",
   );
-  const broken = await mcp.start("check", { issue: "broken" });
-  const failure = { status: "failed", error: "Review failed" };
-  assert.deepEqual(await mcp.waitForResult(t, broken), failure);
-  const nonError = await mcp.start("check", { issue: "non-error" });
-  assert.deepEqual(await mcp.waitForResult(t, nonError), {
-    status: "failed",
-    error: "Workflow failed",
-  });
-  const big = await mcp.start("check", { issue: "big" });
-  assert.deepEqual(await mcp.waitForResult(t, big), {
-    status: "failed",
-    error: "Workflow result must be a JSON value",
-  });
-  const valid = await mcp.start("check", { issue: "valid" });
-  assert.deepEqual(await mcp.waitForResult(t, valid), {
-    status: "completed",
-    result: 4,
-  });
-  assert.deepEqual(await mcp.get(broken), failure);
-  assert.deepEqual(await mcp.cancel(broken), failure);
+  assert.equal(
+    await mcp.failure("check", { issue: "non-error" }),
+    "Workflow failed",
+  );
+  assert.equal(
+    await mcp.failure("check", { issue: "big" }),
+    "Workflow result must be a JSON value",
+  );
+  assert.deepEqual(await mcp.call("check", { issue: "valid" }), { result: 4 });
 });
 
-test("MCP keeps a timeout failure separate from a concurrent success", async (t) => {
+test("MCP keeps a timeout failure separate from a concurrent success", async () => {
   using dir = project();
   dir.write(
     "work.ts",
@@ -278,19 +245,9 @@ test("MCP keeps a timeout failure separate from a concurrent success", async (t)
   assert.deepEqual(tools[0].inputSchema.properties, {
     key: { type: "string" },
   });
-  const slow = await mcp.start("work", { key: "slow" });
-  const fast = await mcp.start("work", { key: "fast" });
-  assert.deepEqual(await mcp.waitForResult(t, fast), {
-    status: "completed",
-    result: "fast",
-  });
-  const failure = {
-    status: "failed",
-    error: 'Workflow "work" timed out after 100 ms',
-  };
-  assert.deepEqual(await mcp.waitForResult(t, slow), failure);
-  assert.deepEqual(await mcp.cancel(slow), failure);
-  assert.deepEqual(await mcp.get(slow), failure);
+  const slow = mcp.failure("work", { key: "slow" });
+  assert.deepEqual(await mcp.call("work", { key: "fast" }), { result: "fast" });
+  assert.equal(await slow, 'Workflow "work" timed out after 100 ms');
 });
 
 test("MCP cancellation stops one command and leaves its sibling run active", async (t) => {
@@ -317,7 +274,11 @@ test("MCP cancellation stops one command and leaves its sibling run active", asy
       description: "Wait for release",
       input: z.object({ key: z.string() }),
       async run({ key }) {
-        const { stdout } = await exec(process.execPath, ["-e", ${JSON.stringify(command)}, key]);
+        const { stdout } = await exec(process.execPath, ["-e", ${JSON.stringify(command)}, key])
+          .catch(error => {
+            writeFileSync(key + ".error", String(error.name));
+            throw error;
+          });
         writeFileSync(key + ".done", "");
         return stdout.trim();
       },
@@ -325,92 +286,91 @@ test("MCP cancellation stops one command and leaves its sibling run active", asy
   `,
   );
   await using mcp = await connect(dir.cwd);
-  const first = await mcp.start("work", { key: "first" });
-  const second = await mcp.start("work", { key: "second" });
+  const controller = new AbortController();
+  const first = mcp.call("work", { key: "first" }, controller.signal);
+  const second = mcp.call("work", { key: "second" });
   const pid = (key: string) => Number(readFileSync(join(dir.cwd, key), "utf8"));
   await t.waitFor(() => {
     assert.ok(pid("first") > 0);
     assert.ok(pid("second") > 0);
   });
 
-  assert.deepEqual(await mcp.cancel(first), { status: "cancelling" });
-  assert.deepEqual(await mcp.waitForResult(t, first), { status: "cancelled" });
-  assert.throws(() => process.kill(pid("first"), 0), { code: "ESRCH" });
+  controller.abort();
+  await assert.rejects(first);
+  await t.waitFor(() =>
+    assert.throws(() => process.kill(pid("first"), 0), { code: "ESRCH" }),
+  );
+  await t.waitFor(() =>
+    assert.equal(
+      readFileSync(join(dir.cwd, "first.error"), "utf8"),
+      "AbortError",
+    ),
+  );
   assert.equal(existsSync(join(dir.cwd, "first.done")), false);
-  assert.deepEqual(await mcp.cancel(first), { status: "cancelled" });
-  assert.deepEqual(await mcp.get(second), { status: "running" });
   assert.equal(process.kill(pid("second"), 0), true);
-
   writeFileSync(join(dir.cwd, "release"), "");
-  const result = { status: "completed", result: "second" };
-  assert.deepEqual(await mcp.waitForResult(t, second), result);
-  assert.deepEqual(await mcp.cancel(second), result);
+  assert.deepEqual(await second, { result: "second" });
 });
 
-test("invalid run controls are tool errors and unknown workflows are protocol errors", async () => {
+test("empty projects expose no tools and unknown calls are protocol errors", async () => {
   using dir = project();
   await using mcp = await connect(dir.cwd);
   const { client } = mcp;
-  const controls = (await client.listTools()).tools.map(({ name }) => name);
-  assert.deepEqual(controls, ["maniple_get_run", "maniple_cancel_run"]);
-  for (const name of controls) {
-    for (const args of [
-      {},
-      { runId: 1 },
-      { runId: "" },
-      { runId: "missing" },
-    ]) {
-      const result = await client.callTool({
-        name,
-        arguments: args,
-      });
-      assert.equal(result.isError, true);
-      const { error } = z
-        .strictObject({ error: z.string() })
-        .parse(result.structuredContent);
-      assert.match(
-        error,
-        args.runId === "missing" ? /Unknown run ID: missing/ : /runId/,
-      );
-    }
-  }
+  assert.deepEqual((await client.listTools()).tools, []);
   await assert.rejects(client.callTool({ name: "missing" }), {
     code: ProtocolErrorCode.InvalidParams,
   });
 });
 
-test("a server restart discards completed results", async (t) => {
-  using dir = project();
-  dir.write(
-    "work.ts",
-    `export default workflow({
-    name: "work", description: "Return a value", input: z.object({}), run: () => 42
-  });`,
-  );
-  let runId: string;
-  {
-    await using mcp = await connect(dir.cwd);
-    runId = await mcp.start("work");
-    assert.deepEqual(await mcp.waitForResult(t, runId), {
-      status: "completed",
-      result: 42,
+test(
+  "MCP preserves the turn failure and subsequent cleanup error",
+  { skip: process.platform === "win32" },
+  async () => {
+    using dir = project();
+    dir.write(
+      "errors.ts",
+      `
+    import { session } from "${sdk}";
+    export default workflow({
+      name: "errors", description: "Fail twice", input: z.object({ auto: z.boolean() }),
+      async run({auto}) {
+        if (auto) {
+          const worker = await session();
+          return worker.run("failed");
+        }
+        await using worker = await session();
+        return await worker.run("failed");
+      },
     });
-  }
-  await using restarted = await connect(dir.cwd);
-  const response = await restarted.client.callTool({
-    name: "maniple_get_run",
-    arguments: { runId },
-  });
-  assert.equal(response.isError, true);
-  assert.deepEqual(response.structuredContent, {
-    error: `Unknown run ID: ${runId}`,
-  });
-});
+  `,
+    );
+    writeFileSync(
+      join(dir.cwd, "codex"),
+      '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" reject-close "$@"\n',
+      { mode: 0o755 },
+    );
+    await using mcp = await connect(dir.cwd, {
+      env: {
+        PATH: dir.cwd,
+        NODE: process.execPath,
+        FIXTURE: join(import.meta.dirname, "fixtures", "codex-server.ts"),
+        LOG: join(dir.cwd, "messages.jsonl"),
+      },
+    });
+    for (const auto of [true, false]) {
+      const message = await mcp.failure("errors", { auto });
+      assert.match(
+        message,
+        /^Model unavailable\nCleanup failed: .*Close failed/,
+      );
+    }
+  },
+);
 
 test(
   "manual and plugin servers leave agent and session permissions to Codex",
   { skip: process.platform === "win32" },
-  async (t) => {
+  async () => {
     using dir = project();
     dir.write(
       "review.ts",
@@ -441,11 +401,7 @@ test(
           LOG: path,
         },
       });
-      const id = await mcp.start("review");
-      assert.deepEqual(await mcp.waitForResult(t, id), {
-        status: "completed",
-        result: "ok",
-      });
+      assert.deepEqual(await mcp.call("review"), { result: "ok" });
       const log = readFileSync(path, "utf8");
       assert.equal(log.match(/"thread\/start"/g)?.length, 2);
       assert.doesNotMatch(log, /"sandbox"|"approvalPolicy"/);
@@ -547,16 +503,17 @@ function assertStartupFails(cwd: string, message: RegExp) {
   assert.match(result.stderr, message);
 }
 
-test("the server reserves both run management names at startup", () => {
+test("the former control names can be used as ordinary workflows", async () => {
   for (const name of ["maniple_get_run", "maniple_cancel_run"]) {
     using dir = project();
     dir.write(
       "reserved.ts",
       `export default workflow({
-      name: "${name}", description: "Reserved name", input: z.object({}), run() {}
+      name: "${name}", description: "User tool", input: z.object({}), run: () => true
     });`,
     );
-    assertStartupFails(dir.cwd, new RegExp(`"${name}" is reserved`));
+    await using mcp = await connect(dir.cwd);
+    assert.deepEqual(await mcp.call(name), { result: true });
   }
 });
 

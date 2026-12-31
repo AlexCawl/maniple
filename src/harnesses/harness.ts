@@ -1,11 +1,13 @@
-import type { z } from "zod";
-
 export interface Harness {
   createSession(options: { cwd: string }): Promise<HarnessSession>;
 }
 
 export interface HarnessSession {
-  run(prompt: string, output?: z.ZodType): Promise<string>;
-  interrupt(): Promise<void>;
+  startTurn(prompt: string, outputSchema?: object): HarnessTurn;
   close(): Promise<void>;
+}
+
+export interface HarnessTurn {
+  readonly result: Promise<string>;
+  interrupt(): Promise<void>;
 }

@@ -20,8 +20,8 @@ The plugin SHALL automatically expose only the current trusted project's workflo
 
 #### Scenario: Run the starter in a trusted project
 - **WHEN** a trusted project contains the starter and has no Maniple dependency or project MCP configuration
-- **THEN** Codex exposes the starter's typed tool, `maniple_get_run` and `maniple_cancel_run`
-- **AND** the caller can start the starter and retrieve its result on the same connection
+- **THEN** Codex exposes only the starter's typed tool
+- **AND** the caller receives its result in the same tool call
 - **AND** opening a second trusted project uses its own catalog without another installation or configuration step
 
 #### Scenario: Untrusted, unknown or disabled project
@@ -89,3 +89,10 @@ Registering `AlexCawl/maniple` without `--ref` SHALL select the public release m
 #### Scenario: Selected release is unavailable
 - **WHEN** the requested tag, release metadata or archive is unavailable
 - **THEN** registration or installation fails without substituting a different version
+
+### Requirement: Plugin tool timeout
+The plugin SHALL configure Codex to allow one hour per MCP tool call.
+
+#### Scenario: Installed plugin
+- **WHEN** Codex loads the local or release plugin without a manual server override
+- **THEN** the effective Maniple server configuration reports `tool_timeout_sec` of 3600

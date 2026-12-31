@@ -12,23 +12,23 @@ import manifest from "#plugin" with { type: "json" };
 import { createCodexClient } from "../src/harnesses/codex/client.ts";
 import { createCodexHarness } from "../src/harnesses/codex/codex.ts";
 import { agent, session, TimeoutError, z } from "../src/index.ts";
-import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
-function project(mode = "normal") {
+function project(mode = "normal", replacement = mode) {
   const resources = new AsyncDisposableStack();
   const directory = resources.use(
     mkdtempDisposableSync(join(tmpdir(), "maniple codex ")),
   );
   const cwd = realpathSync(directory.path);
   const log = join(cwd, "messages.jsonl");
+  let attempts = 0;
   const harness = resources.use(
     createCodexHarness((project) =>
       createCodexClient(project, [
         process.execPath,
         join(import.meta.dirname, "fixtures", "codex-server.ts"),
         log,
-        mode,
+        attempts++ === 0 ? mode : replacement,
       ]),
     ),
   );
@@ -110,8 +110,8 @@ test("parallel sessions share one handshake and keep their own thread IDs", asyn
   assert.equal(process.env.CODEX_SESSION_ID, "parent");
 });
 
-test("failed initialization rejects all waiters before thread creation", async () => {
-  await using runtime = project("reject");
+test("failed initialization rejects all waiters and allows a fresh session", async () => {
+  await using runtime = project("reject", "normal");
   await Promise.all([
     assert.rejects(runtime.createSession(), /Initialization failed/),
     assert.rejects(runtime.createSession(), /Initialization failed/),
@@ -123,6 +123,9 @@ test("failed initialization rejects all waiters before thread creation", async (
       .map((m) => m.method),
     ["initialize"],
   );
+  assert.equal(await runtime.run(() => agent("retry"), {}), "retry");
+  assert.equal(runtime.messages("initialize").length, 2);
+  assert.equal(runtime.messages("turn/start").length, 1);
 });
 
 test("a missing executable propagates the spawn error", async () => {
@@ -361,13 +364,17 @@ test("a turn timeout interrupts only the selected Codex thread", async (t) => {
 
 test("cancelling a run interrupts only its active agent and session turns", async (t) => {
   await using runtime = project();
-  const runs = createRunRegistry(runtime);
+  const controller = new AbortController();
   const next = t.mock.fn();
-  const first = runs.start(async () => {
-    const worker = await session();
-    await Promise.all([worker.run("hold"), agent("hold")]);
-    next();
-  }, {});
+  const first = runtime.run(
+    async () => {
+      const worker = await session();
+      await Promise.all([worker.run("hold"), agent("hold")]);
+      next();
+    },
+    {},
+    controller.signal,
+  );
   const threads = (method: string) =>
     runtime
       .messages(method)
@@ -375,43 +382,61 @@ test("cancelling a run interrupts only its active agent and session turns", asyn
       .sort();
   await t.waitFor(() => assert.equal(threads("turn/start").length, 2));
   const targets = threads("turn/start");
-  const second = runs.start(() => agent("hold"), {});
+  const second = runtime.run(() => agent("hold"), {});
   await t.waitFor(() => assert.equal(threads("turn/start").length, 3));
 
-  assert.deepEqual(runs.cancel(first), { status: "cancelling" });
-  assert.deepEqual(runs.cancel(first), { status: "cancelling" });
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(first), { status: "cancelled" }),
-  );
+  controller.abort();
+  controller.abort();
+  await assert.rejects(first, { name: "AbortError" });
   assert.deepEqual(threads("turn/interrupt"), targets);
   assert.deepEqual(threads("thread/unsubscribe"), targets);
   assert.equal(next.mock.callCount(), 0);
-  assert.deepEqual(runs.get(second), { status: "running" });
   await runtime.run(() => agent("release"), {});
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(second), {
-      status: "completed",
-      result: "finished",
-    }),
-  );
+  assert.equal(await second, "finished");
+});
+
+test("parallel failure interrupts only its own siblings and drains their sessions", async (t) => {
+  await using runtime = project();
+  const other = runtime.run(() => agent("hold"), {});
+  const sent = (method: string) =>
+    runtime
+      .messages(method)
+      .map((m) => m.params.threadId)
+      .sort();
+  await t.waitFor(() => assert.equal(sent("turn/start").length, 1));
+  const failure = Promise.withResolvers<never>();
+  const running = runtime.run(async () => {
+    const worker = await session();
+    await Promise.all([agent("hold"), worker.run("hold"), failure.promise]);
+  }, {});
+  await t.waitFor(() => assert.equal(sent("turn/start").length, 3));
+  failure.reject(new Error("Review failed"));
+  await assert.rejects(running, /Review failed/);
+  assert.deepEqual(sent("turn/interrupt"), ["thread-2", "thread-3"]);
+  assert.deepEqual(sent("thread/unsubscribe"), ["thread-2", "thread-3"]);
+  await runtime.run(() => agent("release"), {});
+  assert.equal(await other, "finished");
 });
 
 test("a late Codex reply cannot resume a cancelled workflow", async (t) => {
   await using runtime = project("reject-interrupt");
-  const runs = createRunRegistry(runtime);
+  const controller = new AbortController();
   const next = t.mock.fn();
-  const id = runs.start(async () => {
-    await agent("hold");
-    next();
-  }, {});
-  await t.waitFor(() => assert.ok(runtime.messages("turn/start").length));
-  runs.cancel(id);
-  await t.waitFor(() => assert.ok(runtime.messages("turn/interrupt").length));
-  assert.deepEqual(runs.get(id), { status: "cancelling" });
-  await runtime.run(() => agent("release"), {});
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(id), { status: "cancelled" }),
+  const running = runtime.run(
+    async () => {
+      await agent("hold");
+      next();
+    },
+    {},
+    controller.signal,
   );
+  await t.waitFor(() => assert.ok(runtime.messages("turn/start").length));
+  controller.abort();
+  await t.waitFor(() => assert.ok(runtime.messages("turn/interrupt").length));
+  assert.equal(runtime.messages("thread/unsubscribe").length, 0);
+  const cancelled = assert.rejects(running, { name: "AbortError" });
+  await runtime.run(() => agent("release"), {});
+  await cancelled;
   assert.equal(next.mock.callCount(), 0);
 });
 
@@ -513,9 +538,16 @@ test("process exit rejects active turns and pending RPCs without masking the fai
     assert.rejects(other.interrupt(), stopped),
   ]);
   await assert.rejects(worker.run("late"), stopped);
-  await assert.rejects(runtime.createSession(), stopped);
   await Promise.all([worker.close(), other.close()]);
   assert.equal(runtime.messages("thread/unsubscribe").length, 0);
+  const replies = await runtime.run(
+    () => Promise.all([agent("one"), agent("two")]),
+    {},
+  );
+  assert.deepEqual(replies, ["one", "two"]);
+  assert.equal(runtime.messages("initialize").length, 2);
+  assert.equal(runtime.messages("turn/start").length, 4);
+  assert.equal(runtime.messages("thread/unsubscribe").length, 2);
 });
 
 test("process exit during interruption rejects the interrupt and the turn", async () => {

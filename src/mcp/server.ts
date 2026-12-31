@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import {
   ProtocolError,
   ProtocolErrorCode,
@@ -7,24 +8,36 @@ import {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import plugin from "#plugin" with { type: "json" };
-import type { RunRegistry } from "../runtime/runs.ts";
+import type { createRuntime } from "../runtime/runtime.ts";
 import type { WorkflowMetadata } from "../sdk/workflow.ts";
 import type { WorkflowRegistry } from "./discovery.ts";
 
 const objectSchema = z.looseObject({ type: z.literal("object") });
-const runInput = z.strictObject({ runId: z.string().min(1) });
-const getRun = {
-  name: "maniple_get_run",
-  description:
-    "Get the status and result or error of a background workflow by runId.",
-  input: runInput,
-};
-const cancelRun = {
-  name: "maniple_cancel_run",
-  description:
-    "Request cancellation of a background workflow by runId and return its current state.",
-  input: runInput,
-};
+const json = z.json();
+
+function resultPayload(value: unknown) {
+  try {
+    const result = json.parse(value ?? null);
+    return result !== null &&
+      typeof result === "object" &&
+      !Array.isArray(result)
+      ? result
+      : { result };
+  } catch (cause) {
+    throw new Error("Workflow result must be a JSON value", { cause });
+  }
+}
+
+function errorMessage(error: unknown): string {
+  try {
+    if (error instanceof SuppressedError) {
+      return `${errorMessage(error.suppressed)}\nCleanup failed: ${errorMessage(error.error)}`;
+    }
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return "Workflow failed";
+  }
+}
 
 function toTool({ name, description, input }: WorkflowMetadata): Tool {
   try {
@@ -48,17 +61,11 @@ function reply(payload: object, isError = false): CallToolResult {
 
 export function createServerFactory(
   workflows: WorkflowRegistry,
-  runs: RunRegistry,
+  runtime: ReturnType<typeof createRuntime>,
 ) {
-  for (const { name } of [getRun, cancelRun]) {
-    if (workflows.has(name)) {
-      throw new Error(`Workflow name "${name}" is reserved by Maniple`);
-    }
-  }
   const tools = Array.from(workflows.values(), (workflow) =>
     toTool(workflow.meta),
   );
-  tools.push(toTool(getRun), toTool(cancelRun));
   return () => {
     const server = new Server(
       { name: plugin.name, version: plugin.version },
@@ -67,19 +74,7 @@ export function createServerFactory(
     server.setRequestHandler("tools/list", () => ({ tools }));
     server.setRequestHandler(
       "tools/call",
-      ({ params: { name, arguments: args } }) => {
-        if (name === getRun.name || name === cancelRun.name) {
-          const parsed = runInput.safeParse(args);
-          if (!parsed.success) {
-            return reply({ error: "Expected a nonempty runId string" }, true);
-          }
-          const { runId } = parsed.data;
-          const state =
-            name === cancelRun.name ? runs.cancel(runId) : runs.get(runId);
-          if (!state) return reply({ error: `Unknown run ID: ${runId}` }, true);
-          return reply(state);
-        }
-
+      async ({ params: { name, arguments: args } }, { mcpReq }) => {
         const workflow = workflows.get(name);
         if (!workflow) {
           throw new ProtocolError(
@@ -87,7 +82,20 @@ export function createServerFactory(
             `Unknown workflow: ${name}`,
           );
         }
-        return reply({ runId: runs.start(workflow, args ?? {}) });
+        mcpReq.signal.throwIfAborted();
+        const request = new AbortController();
+        // MCP cancellation reasons can be strings. SDK callers expect AbortError.
+        const cancellation = addAbortListener(mcpReq.signal, () =>
+          request.abort(),
+        );
+        try {
+          const value = await runtime.run(workflow, args ?? {}, request.signal);
+          return reply(resultPayload(value));
+        } catch (error) {
+          return reply({ error: errorMessage(error) }, true);
+        } finally {
+          cancellation[Symbol.dispose]();
+        }
       },
     );
     return server;

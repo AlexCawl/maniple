@@ -9,7 +9,8 @@ import {
   z,
 } from "../src/index.ts";
 import type { HarnessSession } from "../src/harnesses/harness.ts";
-import { createRuntime, currentSignal } from "../src/runtime/runtime.ts";
+import { currentSignal } from "../src/runtime/scope.ts";
+import { createRuntime } from "../src/runtime/runtime.ts";
 
 function runtimeWith(createSession: () => Promise<HarnessSession>) {
   return createRuntime({
@@ -150,8 +151,7 @@ test("the workflow deadline includes automatic session cleanup", async (t) => {
   const gate = Promise.withResolvers<void>();
   const close = t.mock.fn(() => gate.promise);
   const runtime = runtimeWith(async () => ({
-    run: async () => "unused",
-    interrupt: async () => {},
+    startTurn: () => assert.fail("Unexpected turn"),
     close,
   }));
   const check = workflow({
@@ -170,8 +170,7 @@ test("the workflow deadline includes automatic session cleanup", async (t) => {
 test("timeout releases open sessions even when the workflow never settles", async (t) => {
   const close = t.mock.fn(async () => {});
   const runtime = runtimeWith(async () => ({
-    run: async () => "unused",
-    interrupt: async () => {},
+    startTurn: () => assert.fail("Unexpected turn"),
     close,
   }));
   const check = workflow({
@@ -193,7 +192,7 @@ test("late session handles close once without a prompt", async (t) => {
   ]) {
     const opening = Promise.withResolvers<HarnessSession>();
     const runtime = runtimeWith(() => opening.promise);
-    const run = t.mock.fn(async () => "unexpected");
+    const startTurn = t.mock.fn(() => assert.fail("Unexpected turn"));
     const close = t.mock.fn(async () => {});
     await assert.rejects(
       runtime.run(async () => {
@@ -201,9 +200,9 @@ test("late session handles close once without a prompt", async (t) => {
       }, {}),
       TimeoutError,
     );
-    opening.resolve({ run, close, interrupt: async () => {} });
+    opening.resolve({ startTurn, close });
     await t.waitFor(() => assert.equal(close.mock.callCount(), 1));
-    assert.equal(run.mock.callCount(), 0);
+    assert.equal(startTurn.mock.callCount(), 0);
   }
 });
 
@@ -214,8 +213,10 @@ test("an expired turn stays busy until its late reply and the session can be reu
   });
   const close = t.mock.fn(async () => {});
   const runtime = runtimeWith(async () => ({
-    run: async (prompt) => (prompt === "hold" ? gate.promise : prompt),
-    interrupt,
+    startTurn: (prompt) => ({
+      result: prompt === "hold" ? gate.promise : Promise.resolve(prompt),
+      interrupt,
+    }),
     close,
   }));
   await runtime.run(async () => {
@@ -239,8 +240,7 @@ test("a timed workflow interrupts a borrowed session and a one-shot turn", async
   const interrupt = t.mock.fn(async () => {});
   const close = t.mock.fn(async () => {});
   const runtime = runtimeWith(async () => ({
-    run: () => reply.promise,
-    interrupt,
+    startTurn: () => ({ result: reply.promise, interrupt }),
     close,
   }));
   await runtime.run(async () => {
@@ -263,8 +263,7 @@ test("a one-shot timeout includes asynchronous output validation", async (t) => 
   const close = t.mock.fn(async () => {});
   const gate = Promise.withResolvers<boolean>();
   const runtime = runtimeWith(async () => ({
-    run: async () => "42",
-    interrupt,
+    startTurn: () => ({ result: Promise.resolve("42"), interrupt }),
     close,
   }));
   await runtime.run(async () => {

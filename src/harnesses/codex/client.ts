@@ -13,7 +13,7 @@ type Requests = {
   "turn/start": {
     threadId: string;
     input: [{ type: "text"; text: string; text_elements: [] }];
-    outputSchema?: z.core.JSONSchema.BaseSchema;
+    outputSchema?: object;
   };
   "turn/interrupt": { threadId: string; turnId: string };
   "thread/unsubscribe": { threadId: string };

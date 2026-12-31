@@ -6,8 +6,8 @@ it as a typed MCP tool from any supported agent.
 
 For example, a developer asks for a bug fix. The workflow gives the issue to
 an agent, runs the tests, and requests an independent review. It can return
-feedback to the same agent and retry up to a limit. The developer can keep
-using the original chat while the workflow runs.
+feedback to the same agent and retry up to a limit. The calling agent
+receives the result or error in the original tool call.
 
 ## Principles
 

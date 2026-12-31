@@ -15,6 +15,7 @@ await import(pathToFileURL(join(home, '${entry}')));`;
     mcpServers: {
       maniple: {
         command: "node",
+        tool_timeout_sec: 3600,
         args: [
           "--input-type=module",
           "--eval",

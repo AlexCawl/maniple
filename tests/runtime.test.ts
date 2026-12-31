@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import type { HarnessSession } from "../src/harnesses/harness.ts";
-import { session, workflow, z } from "../src/index.ts";
+import { agent, exec, session, workflow, z } from "../src/index.ts";
 import { workflowDirectory } from "../src/mcp/discovery.ts";
-import { createRunRegistry } from "../src/runtime/runs.ts";
-import { createRuntime, currentRun } from "../src/runtime/runtime.ts";
+import { currentRun, currentSignal } from "../src/runtime/scope.ts";
+import { createRuntime } from "../src/runtime/runtime.ts";
 
 test("the runtime opens sessions on demand in the selected project", async (t) => {
   const session: HarnessSession = {
-    run: async (prompt) => prompt,
-    interrupt: async () => {},
+    startTurn: (prompt) => ({
+      result: Promise.resolve(prompt),
+      async interrupt() {},
+    }),
     close: async () => {},
   };
   const createSession = t.mock.fn(async () => session);
@@ -18,7 +20,9 @@ test("the runtime opens sessions on demand in the selected project", async (t) =
 
   assert.equal(runtime.cwd, resolve("project"));
   assert.equal(createSession.mock.callCount(), 0);
-  assert.equal(await runtime.createSession(), session);
+  const worker = await runtime.createSession();
+  assert.equal(await worker.run("ok"), "ok");
+  await worker.close();
   assert.deepEqual(createSession.mock.calls[0].arguments, [
     { cwd: runtime.cwd },
   ]);
@@ -31,7 +35,7 @@ test("MCP looks for workflows relative to the project root", () => {
   );
 });
 
-test("the registry defers validation and waits for a pending session close", async (t) => {
+test("the runtime validates once and waits for a pending session close", async (t) => {
   const cleanup = Promise.withResolvers<void>();
   const close = t.mock.fn(() => cleanup.promise);
   const runtime = createRuntime({
@@ -39,14 +43,12 @@ test("the registry defers validation and waits for a pending session close", asy
     harness: {
       async createSession() {
         return {
-          run: async (prompt) => prompt,
-          interrupt: async () => {},
+          startTurn: () => assert.fail("Unexpected turn"),
           close,
         };
       },
     },
   });
-  const runs = createRunRegistry(runtime);
   const validate = t.mock.fn(() => true);
   const result = { count: 1 };
   const work = workflow({
@@ -60,16 +62,15 @@ test("the registry defers validation and waits for a pending session close", asy
     },
   });
 
-  const id = runs.start(work, {});
-  assert.equal(validate.mock.callCount(), 0);
+  const completed = t.mock.fn();
+  const running = runtime.run(work, {}).then(completed);
   await t.waitFor(() => assert.equal(close.mock.callCount(), 1));
   assert.equal(validate.mock.callCount(), 1);
-  assert.deepEqual(runs.get(id), { status: "running" });
+  assert.equal(completed.mock.callCount(), 0);
   cleanup.resolve();
-  await t.waitFor(() => assert.equal(runs.get(id)?.status, "completed"));
+  await running;
   assert.equal(close.mock.callCount(), 1);
-  result.count++;
-  assert.deepEqual(runs.get(id), { status: "completed", result: { count: 1 } });
+  assert.deepEqual(completed.mock.calls[0].arguments, [result]);
 });
 
 test("nested workflows share their own run context across concurrent calls", async () => {
@@ -87,7 +88,7 @@ test("nested workflows share their own run context across concurrent calls", asy
       const context = currentRun();
       assert.ok(context);
       assert.equal(await nested({}), context);
-      return context;
+      return { ...context, signal: currentSignal()! };
     },
   });
 
@@ -104,8 +105,10 @@ test("nested workflows share their own run context across concurrent calls", asy
   assert.equal(b.cwd, second.cwd);
   assert.equal(a.createSession, first.createSession);
   assert.equal(b.createSession, second.createSession);
-  assert.equal(a.signal, controller.signal);
   assert.notEqual(a.signal, b.signal);
+  controller.abort();
+  assert.equal(a.signal.aborted, true);
+  assert.equal(b.signal.aborted, false);
   assert.equal(currentRun(), undefined);
 });
 
@@ -114,14 +117,40 @@ const runtimeWithoutSessions = createRuntime({
   harness: { createSession: () => assert.fail("Unexpected session") },
 });
 
+test("a finished run rejects late SDK work after success or failure", async (t) => {
+  const body = t.mock.fn(() => "late");
+  const nested = workflow({
+    name: "late",
+    description: "Attempt a late call",
+    input: z.object({}),
+    run: body,
+  });
+  for (const fail of [false, true]) {
+    const gate = Promise.withResolvers<void>();
+    let later: Promise<void>;
+    const run = runtimeWithoutSessions.run(async () => {
+      later = gate.promise.then(async () => {
+        const reason = fail ? { name: "AbortError" } : /run has ended/;
+        await assert.rejects(exec(process.execPath, ["--version"]), reason);
+        await assert.rejects(agent("late"), reason);
+        await assert.rejects(session(), reason);
+        await assert.rejects(nested({}), reason);
+      });
+      if (fail) throw new Error("failed");
+    }, {});
+    if (fail) await assert.rejects(run, /failed/);
+    else await run;
+    gate.resolve();
+    await later!;
+  }
+  assert.equal(body.mock.callCount(), 0);
+});
+
 test("cancellation before dispatch skips the workflow entirely", async (t) => {
-  const runs = createRunRegistry(runtimeWithoutSessions);
   const work = t.mock.fn(async () => "unexpected");
-  const id = runs.start(work, {});
-  assert.deepEqual(runs.cancel(id), { status: "cancelling" });
-  assert.deepEqual(runs.cancel(id), { status: "cancelling" });
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(id), { status: "cancelled" }),
+  await assert.rejects(
+    runtimeWithoutSessions.run(work, {}, AbortSignal.abort()),
+    { name: "AbortError" },
   );
   assert.equal(work.mock.callCount(), 0);
 });
@@ -137,58 +166,71 @@ test("cancelling during validation blocks the handler and later nested calls", a
     input: z.object({}).refine(validate),
     run: body,
   });
-  await runtimeWithoutSessions.run(
-    async () => {
-      const first = nested({});
-      await t.waitFor(() => assert.equal(validate.mock.callCount(), 1));
-      controller.abort();
-      gate.resolve(true);
-      await assert.rejects(first, { name: "AbortError" });
-      await assert.rejects(nested({}), { name: "AbortError" });
-      assert.equal(validate.mock.callCount(), 1);
-      assert.equal(body.mock.callCount(), 0);
+  const work = t.mock.fn(async () => {
+    const first = nested({});
+    await t.waitFor(() => assert.equal(validate.mock.callCount(), 1));
+    controller.abort();
+    gate.resolve(true);
+    await assert.rejects(first, { name: "AbortError" });
+    await assert.rejects(nested({}), { name: "AbortError" });
+  });
+  await assert.rejects(
+    runtimeWithoutSessions.run(work, {}, controller.signal),
+    {
+      name: "AbortError",
     },
+  );
+  await work.mock.calls[0].result;
+  assert.equal(validate.mock.callCount(), 1);
+  assert.equal(body.mock.callCount(), 0);
+});
+
+test("a late success cannot replace an accepted cancellation", async () => {
+  const controller = new AbortController();
+  const gate = Promise.withResolvers<string>();
+  const running = runtimeWithoutSessions.run(
+    () => gate.promise,
     {},
     controller.signal,
   );
-});
-
-test("a late success cannot replace an accepted cancellation", async (t) => {
-  const runs = createRunRegistry(runtimeWithoutSessions);
-  const gate = Promise.withResolvers<string>();
-  const work = t.mock.fn(() => gate.promise);
-  const id = runs.start(work, {});
-  await t.waitFor(() => assert.equal(work.mock.callCount(), 1));
-  assert.deepEqual(runs.cancel(id), { status: "cancelling" });
-  assert.deepEqual(runs.get(id), { status: "cancelling" });
+  controller.abort();
   gate.resolve("too late");
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(id), { status: "cancelled" }),
-  );
+  await assert.rejects(running, { name: "AbortError" });
 });
 
 test("earlier cancellation wins when cleanup outlasts the workflow timeout", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const runs = createRunRegistry(runtimeWithoutSessions);
+  const controller = new AbortController();
   const started = Promise.withResolvers<void>();
   const cleanup = Promise.withResolvers<void>();
+  const close = t.mock.fn(() => cleanup.promise);
+  const runtime = createRuntime({
+    cwd: import.meta.dirname,
+    harness: {
+      async createSession() {
+        return { startTurn: () => assert.fail("Unexpected turn"), close };
+      },
+    },
+  });
   const work = workflow({
     name: "work",
     description: "Wait for cleanup",
     input: z.object({}),
     timeoutMs: 100,
     async run() {
+      await session();
       started.resolve();
-      await cleanup.promise;
+      await new Promise(() => {});
     },
   });
-  const id = runs.start(work, {});
+  const settled = t.mock.fn();
+  const running = runtime.run(work, {}, controller.signal).finally(settled);
   await started.promise;
-  assert.deepEqual(runs.cancel(id), { status: "cancelling" });
+  controller.abort();
   t.mock.timers.tick(200);
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(runs.get(id), { status: "cancelling" });
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(settled.mock.callCount(), 0);
   cleanup.resolve();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.deepEqual(runs.get(id), { status: "cancelled" });
+  await assert.rejects(running, { name: "AbortError" });
 });

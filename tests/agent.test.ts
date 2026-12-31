@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { agent, session, workflow, z } from "../src/index.ts";
-import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
 function fakeRuntime(
   reply: (
     turns: readonly string[],
-    output?: z.ZodType,
+    output?: object,
   ) => string | Promise<string> = (turns) => turns.join(" / "),
 ) {
   const conversations: { prompts: string[]; closes: number }[] = [];
@@ -19,11 +18,13 @@ function fakeRuntime(
         const conversation = { prompts, closes: 0 };
         conversations.push(conversation);
         return {
-          async run(prompt, output) {
+          startTurn(prompt, output) {
             prompts.push(prompt);
-            return reply(prompts, output);
+            return {
+              result: Promise.resolve(reply(prompts, output)),
+              async interrupt() {},
+            };
           },
-          async interrupt() {},
           async close() {
             conversation.closes++;
           },
@@ -64,7 +65,7 @@ test("each turn uses its own output schema and infers the parsed type", async ()
     .transform(async (value) => value.approved);
   const { runtime } = fakeRuntime((_, schema) => {
     if (!schema) return "plain text";
-    assert.equal(schema, output);
+    assert.deepEqual(schema, z.toJSONSchema(output, { io: "input" }));
     return '{"approved":false}';
   });
 
@@ -112,6 +113,28 @@ test("a session rejects overlapping turns and remains usable after a failed turn
     assert.equal(await worker.run("retry"), "recovered");
   }, {});
   assert.deepEqual(conversations[0].prompts, ["start", "retry"]);
+});
+
+test("the session stays busy until output validation and close both finish", async () => {
+  const { runtime, conversations } = fakeRuntime(() => "42");
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<boolean>();
+  const output = z.number().refine(() => {
+    started.resolve();
+    return gate.promise;
+  });
+  await runtime.run(async () => {
+    const worker = await session();
+    const turn = worker.run({ prompt: "check", output });
+    await started.promise;
+    await assert.rejects(worker.run("overlap"), /active turn/);
+    const closed = worker.close();
+    assert.equal(conversations[0].closes, 0);
+    gate.resolve(true);
+    assert.equal(await turn, 42);
+    await closed;
+  }, {});
+  assert.deepEqual(conversations, [{ prompts: ["check"], closes: 1 }]);
 });
 
 test("manual close and automatic disposal close the session only once", async () => {
@@ -186,6 +209,27 @@ test("cancellation during session creation closes the handle without a turn", as
   assert.deepEqual(conversations, [{ prompts: [], closes: 1 }]);
 });
 
+test("cancellation frees sessions even when output validation stalls", async () => {
+  const { runtime, conversations } = fakeRuntime(() => "42");
+  const controller = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const output = z.number().refine(() => {
+    started.resolve();
+    return new Promise<boolean>(() => {});
+  });
+  const running = runtime.run(
+    () => agent({ prompt: "validate", output }),
+    {},
+    controller.signal,
+  );
+  await started.promise;
+  controller.abort();
+  const cancelled = assert.rejects(running, { name: "AbortError" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(conversations, [{ prompts: ["validate"], closes: 1 }]);
+  await cancelled;
+});
+
 test("agent calls require a runtime", async () => {
   await assert.rejects(agent("review"), /active workflow run/);
   await assert.rejects(session(), /active workflow run/);
@@ -204,51 +248,58 @@ test("cancellation drains parallel one-shot calls after the first rejection", as
         const reply = Promise.withResolvers<string>();
         let prompt: string;
         return {
-          run(value) {
+          startTurn(value) {
             prompt = value;
             started();
-            return reply.promise;
-          },
-          async interrupt() {
-            reply.reject(new DOMException("Interrupted", "AbortError"));
+            return {
+              result: reply.promise,
+              async interrupt() {
+                reply.reject(new DOMException("Interrupted", "AbortError"));
+              },
+            };
           },
           close: () => close(prompt),
         };
       },
     },
   });
-  const runs = createRunRegistry(runtime);
+  const controller = new AbortController();
   const rejected = t.mock.fn();
-  const id = runs.start(async () => {
-    await Promise.all([agent("fast"), agent("slow")]).catch(rejected);
-  }, {});
+  const settled = t.mock.fn();
+  const running = runtime
+    .run(
+      async () => {
+        await Promise.all([agent("fast"), agent("slow")]).catch(rejected);
+      },
+      {},
+      controller.signal,
+    )
+    .finally(settled);
   await t.waitFor(() => assert.equal(started.mock.callCount(), 2));
-  runs.cancel(id);
+  controller.abort();
   await t.waitFor(() => assert.equal(rejected.mock.callCount(), 1));
   assert.equal(close.mock.callCount(), 2);
-  assert.deepEqual(runs.get(id), { status: "cancelling" });
+  assert.equal(settled.mock.callCount(), 0);
   cleanup.resolve();
-  await t.waitFor(() =>
-    assert.deepEqual(runs.get(id), { status: "cancelled" }),
-  );
+  await assert.rejects(running, { name: "AbortError" });
 });
 
-test("a caught cancellation cannot start another agent, session or turn", async () => {
+test("a caught cancellation cannot start another agent, session or turn", async (t) => {
   const controller = new AbortController();
   const { runtime, conversations } = fakeRuntime(() => {
     controller.abort();
     return "late";
   });
-  await runtime.run(
-    async () => {
-      const worker = await session();
-      await assert.rejects(worker.run("first"), { name: "AbortError" });
-      await assert.rejects(worker.run("next"), { name: "AbortError" });
-      await assert.rejects(session(), { name: "AbortError" });
-      await assert.rejects(agent("review"), { name: "AbortError" });
-    },
-    {},
-    controller.signal,
-  );
+  const work = t.mock.fn(async () => {
+    const worker = await session();
+    await assert.rejects(worker.run("first"), { name: "AbortError" });
+    await assert.rejects(worker.run("next"), { name: "AbortError" });
+    await assert.rejects(session(), { name: "AbortError" });
+    await assert.rejects(agent("review"), { name: "AbortError" });
+  });
+  await assert.rejects(runtime.run(work, {}, controller.signal), {
+    name: "AbortError",
+  });
+  await work.mock.calls[0].result;
   assert.deepEqual(conversations, [{ prompts: ["first"], closes: 1 }]);
 });

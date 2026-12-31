@@ -1,10 +1,6 @@
 import type { z } from "zod";
-import { currentRun, currentSignal, withSignal } from "../runtime/runtime.ts";
-import {
-  validateTimeout,
-  withDeadline,
-  type TimeoutOptions,
-} from "../runtime/timeout.ts";
+import { checkActive, inWorkflow } from "../runtime/scope.ts";
+import { validateTimeout, type TimeoutOptions } from "../runtime/timeout.ts";
 
 export interface WorkflowMetadata<
   Schema extends z.ZodType = z.ZodType,
@@ -33,25 +29,14 @@ export function workflow<Schema extends z.ZodType, Result>(
     ...(timeoutMs !== undefined && { timeoutMs }),
   });
 
-  async function execute(value: z.input<Schema>): Promise<Awaited<Result>> {
-    const signal = currentSignal();
-    signal?.throwIfAborted();
-    const parsed = await input.parseAsync(value);
-    signal?.throwIfAborted();
-    const result = await run(parsed);
-    signal?.throwIfAborted();
-    return result;
-  }
-
-  async function invoke(value: z.input<Schema>): Promise<Awaited<Result>> {
-    if (timeoutMs === undefined || currentRun()?.entry === invoke)
-      return execute(value);
-    return withDeadline(
-      `Workflow "${name}"`,
-      timeoutMs,
-      currentSignal(),
-      (signal) => withSignal(signal, () => execute(value)),
-    );
+  function invoke(value: z.input<Schema>): Promise<Awaited<Result>> {
+    return inWorkflow(meta, async (): Promise<Awaited<Result>> => {
+      const parsed = await input.parseAsync(value);
+      checkActive();
+      const result = await run(parsed);
+      checkActive();
+      return result;
+    });
   }
 
   return Object.freeze(Object.assign(invoke, { meta }));

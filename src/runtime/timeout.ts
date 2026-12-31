@@ -61,12 +61,14 @@ export async function withDeadline<T>(
 export function waitForResult<T>(
   work: Promise<T>,
   signal: AbortSignal,
+  cancellation: "wait" | "reject" = "wait",
 ): Promise<T> {
-  const expired = Promise.withResolvers<never>();
+  const stopped = Promise.withResolvers<never>();
   const listener = addAbortListener(signal, () => {
-    if (signal.reason instanceof TimeoutError) expired.reject(signal.reason);
+    if (cancellation === "reject" || signal.reason instanceof TimeoutError)
+      stopped.reject(signal.reason);
   });
-  return Promise.race([work, expired.promise]).finally(() =>
+  return Promise.race([work, stopped.promise]).finally(() =>
     listener[Symbol.dispose](),
   );
 }

@@ -44,13 +44,13 @@ An operation timeout SHALL affect only the selected call. A caller that catches 
 - **WHEN** a session becomes available after its opening deadline
 - **THEN** it is closed without sending a prompt
 
-### Requirement: Background timeout reporting
-An unhandled timeout SHALL produce a stable `failed` result identifying the operation and timeout duration. Manual cancellation SHALL remain distinct.
+### Requirement: Tool timeout reporting
+An unhandled workflow or step timeout SHALL return a tool error naming the operation and timeout duration. Earlier request cancellation SHALL take precedence.
 
-#### Scenario: Failure after expiry
-- **WHEN** the client looks up a timed-out run and subsequently tries to cancel it
-- **THEN** both calls return the same failure
+#### Scenario: Operation expires
+- **WHEN** a workflow exceeds its deadline
+- **THEN** the caller receives the timeout on the original request even if cleanup is pending
 
 #### Scenario: Earlier cancellation
-- **WHEN** cancellation is accepted before the deadline
-- **THEN** the final state is `cancelled` even if cleanup outlasts the timeout
+- **WHEN** the client cancels before the deadline and cleanup outlasts it
+- **THEN** the request stays cancelled

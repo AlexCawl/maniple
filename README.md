@@ -1,8 +1,8 @@
 # Maniple
 
 Maniple runs local TypeScript workflows as MCP tools. A workflow can call
-Codex, start commands and compose other workflows. The caller gets a run ID
-immediately and can keep working while the workflow runs.
+Codex, start commands and compose other workflows. One tool call returns
+the workflow result or error directly.
 See [VISION.md](VISION.md) for the project goals.
 
 ## Install the Codex plugin
@@ -46,7 +46,7 @@ Workflow code and `exec()` retain host permissions.
 Open Codex at a project root explicitly trusted in your Codex profile.
 The plugin checks the exact directory against the user and effective
 configuration before importing any workflow. If Codex cannot confirm trust,
-only the two run controls are available. Open the trusted root directly
+Maniple lists no tools. Open the trusted root directly
 when working in a subdirectory. Try this request.
 
 > Use the Maniple workflow-authoring skill to create an issue_key workflow
@@ -97,9 +97,8 @@ The plugin leaves editor settings and `tsconfig.json` untouched.
 
 After creating or editing a workflow, **open a new Codex chat at the same
 root**. It loads the new schema and implementation together. Ask Codex to
-call `issue_key` with `{"number":42}` and poll `maniple_get_run`. Keep the old
-chat open to finish or cancel its runs. Run IDs belong to one connection
-and a server restart discards them.
+call `issue_key` with `{"number":42}`. The tool returns `{"key":"BUG-42"}`.
+Keep the old chat open until its pending calls finish.
 
 ### Disable or migrate
 
@@ -149,11 +148,11 @@ npm run test:mcp:codex
 The test builds Maniple and starts a stdio MCP server in `examples/`.
 It calls `extract_issues` with the text `Fix bug-42 after API-7. See BUG-42 for details.`
 The workflow asks Codex for issue keys and checks the reply with Zod.
-The client polls `maniple_get_run` with the returned ID and verifies the
-same result twice. The test times out after 180 seconds.
+The client checks the result of that single call. The test times out after
+180 seconds.
 
 ```json
-{ "status": "completed", "result": { "keys": ["BUG-42", "API-7"] } }
+{ "keys": ["BUG-42", "API-7"] }
 ```
 
 ### Connect Codex manually
@@ -173,7 +172,7 @@ Run `codex mcp get maniple --json` in the trusted project to check the
 entry. Start a new Codex session and try this request.
 
 > Call extract_issues with "Fix bug-42 after API-7. See BUG-42 for details."
-> Use maniple_get_run with the returned runId until the run finishes.
+> Show the returned issue keys.
 
 ### Use your own project with manual setup
 
@@ -238,6 +237,12 @@ Each call returns a promise. Zod applies defaults and transforms before
 when a nested workflow has stricter validation. The callable exposes its
 name, description, and input schema through the read-only `meta` property.
 
+Await the work you start. When the top-level handler finishes, Maniple stops
+accepting new SDK calls from that run. An uncaught failure interrupts sibling
+commands and agent turns. Subject to deadlines, the runtime waits for pending
+operations and closes its sessions before returning. A caught error allows
+the handler to recover and continue.
+
 ## Timeouts
 
 Set `timeoutMs` on a workflow definition to limit each invocation. The
@@ -248,7 +253,7 @@ Values must be integers from 1 to 2,147,483,647 milliseconds.
 
 An expired call rejects with `TimeoutError` from `maniple`. The error
 includes the operation and its duration in milliseconds. An unhandled
-timeout produces a `failed` MCP run. Manual cancellation stays distinct.
+timeout returns an MCP tool error. Manual cancellation stays distinct.
 
 The timer can stop waiting for a promise and prevent further SDK work.
 Synchronous JavaScript can delay timers. Existing side effects and
@@ -259,7 +264,9 @@ unmanaged operations can outlive the deadline.
 Agent calls require an active Maniple run with a harness adapter. The internal
 Codex adapter runs turns on ephemeral App Server threads. It uses the local
 profile and declines requests for extra permissions, command execution approval,
-and file change approval.
+and file change approval. If the App Server exits, its conversations fail.
+The next session starts a new server. Concurrent sessions share that server.
+Maniple never replays a prompt after a disconnect.
 
 ```ts
 import { agent, session, workflow, z } from "maniple";
@@ -320,55 +327,44 @@ ASCII letters, digits, dots, underscores or hyphens and a nonempty description.
 The input must convert to JSON Schema with an object at the root. This
 restriction applies only to workflows published over MCP.
 
-`tools/list` returns workflows in filename order with their declared names,
-descriptions and input schemas, followed by the built-in tools
-`maniple_get_run` and `maniple_cancel_run`. Both names are reserved. A missing
-or empty directory leaves only these two tools. Discovery skips subdirectories,
-symbolic link entries and `.d.ts` files. The workflow directory must resolve
-inside the project. Invalid exports, duplicate or reserved names, import
-failures and unsupported schemas stop startup. Open a new chat for plugin
-changes or restart a manually configured server.
+`tools/list` returns only project workflows in filename order with their
+declared names, descriptions and input schemas. A missing or empty directory
+yields an empty list. Discovery skips subdirectories, symbolic link entries
+and `.d.ts` files. The workflow directory must resolve inside the project.
+Invalid exports, duplicate names, import failures and unsupported schemas
+stop startup. Open a new chat for plugin changes or restart a manually
+configured server.
 
 The server routes console logs to stderr. Reserve stdout for MCP messages.
 
-### Background runs
+### Results and errors
 
-Calling a workflow tool returns `{ runId }` immediately. Call
-`maniple_get_run` with that ID on the same server to check progress.
-Use `maniple_cancel_run` with the same `{ runId }` to request cancellation.
-All tools return structured content and matching JSON text.
+Await the original `tools/call` request. It returns the workflow's JSON
+object in `structuredContent` and matching JSON text in `content`. Arrays,
+scalars and null use a `result` field. A missing return becomes
+`{"result":null}`. Independent requests can finish in any order.
 
-| Response                          | Meaning                                                |
-| --------------------------------- | ------------------------------------------------------ |
-| `{ status: "running" }`           | The run is pending. Check again later.                 |
-| `{ status: "cancelling" }`        | Cancellation was requested. Cleanup is pending.        |
-| `{ status: "cancelled" }`         | The run stopped and cleanup finished.                  |
-| `{ status: "completed", result }` | The run finished. A missing return value becomes null. |
-| `{ status: "failed", error }`     | The run failed. The error contains the message.        |
+Validation, execution, timeout, cleanup and invalid JSON results produce
+`isError: true` with an `error` message. If automatic session disposal also
+fails, the original failure appears first. An unknown tool name is a
+protocol error.
 
-Validation happens after acknowledgement. Invalid workflow input, an
-uncaught exception or a non-JSON result fails that run. An invalid or
-unknown ID fails the lookup or cancellation request.
-
-Run IDs belong to one server process. Keep the same process open for
-follow-up calls. Repeated lookups return the same final state. A restart
-discards all IDs and results, including those from completed runs.
+Clients migrating from background runs should remove polling and status
+checks. Maniple keeps no result history. Calling a workflow again starts
+new work and may repeat side effects. The Codex plugin sets `tool_timeout_sec`
+to 3600 (one hour) per call. For manual connections, allow enough time in
+your MCP client for the workflow, including agent calls and cleanup.
 
 ### Cancellation
 
-`maniple_cancel_run` immediately returns `cancelling` for an active run.
-Poll `maniple_get_run` until it returns `cancelled`. Repeating a cancellation
-returns the current state and preserves any final result or error.
+Cancel the pending MCP request to interrupt its commands and agent turns.
+Other requests keep running. A cancelled workflow cannot start new SDK work
+or use a late reply. Cleanup can continue after the client stops waiting.
 
-Cancellation interrupts active commands and agent turns in the selected
-run, including nested workflows. Starting another command, session, agent
-turn or nested workflow rejects with `AbortError`.
-Maniple waits for the workflow to settle, child processes to close and
-sessions to finish cleanup. A late reply cannot resume a cancelled run.
-
-Cancellation is cooperative. Synchronous code blocks the server's event
-loop. Unrelated I/O or a turn that ignores interruption can keep a run in
-`cancelling`. Cancellation leaves existing file changes in place.
+Maniple starts closing sessions even if a handler or output validator
+is waiting on an unresolved promise. Synchronous JavaScript blocks the event
+loop. Unmanaged I/O can continue and a turn that ignores interruption can delay cleanup.
+Cancellation leaves existing file changes in place.
 
 ## Local commands
 
@@ -513,7 +509,7 @@ Run `npm run test:plugin` with the Codex CLI on `PATH`. It installs the
 packaged marketplace in isolated profiles, checks trust and manual overrides,
 and runs the installed [starter](plugins/maniple/skills/workflow-authoring/assets/issue-key.ts)
 in two clean projects. It also checks SDK resolution, type errors and
-catalog refresh during an active run. No login or model turn is needed.
+catalog refresh across chats. No login or model turn is needed.
 
 ### Local Codex session test
 
@@ -541,7 +537,7 @@ history only. Both threads share the project files and local profile.
 ## Modules
 
 - `src/sdk/` defines the workflow API exported through `src/index.ts`.
-- `src/runtime/` tracks background runs and opens sessions through an injected harness.
+- `src/runtime/` owns execution scopes, deadlines and session lifetimes.
 - `src/harnesses/` defines the adapter and session contracts and contains the Codex adapter.
 - `src/plugin/` handles trusted plugin discovery and isolated type checking.
-- `src/mcp/` serves trusted workflows and run management tools over stdio.
+- `src/mcp/` serves trusted workflows over stdio and returns their results.

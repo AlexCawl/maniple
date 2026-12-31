@@ -32,12 +32,13 @@ export function createCodexHarness(
     async createSession({ cwd }) {
       if (disposed) throw new Error("Codex harness is closed");
       const project = resolve(cwd);
-      client ??= connect(project);
-      if (client.cwd !== project) {
+      if (client && client.cwd !== project) {
         throw new Error("A Codex harness belongs to a single project");
       }
-      await client.ready;
-      return startSession(client);
+      if (!client || client.stopped) client = connect(project);
+      const current = client;
+      await current.ready;
+      return startSession(current);
     },
     async [Symbol.asyncDispose]() {
       disposed = true;

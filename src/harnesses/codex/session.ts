@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { HarnessSession } from "../harness.ts";
 import type { CodexClient } from "./client.ts";
-import { startTurn, type CodexTurn } from "./turn.ts";
+import { startTurn } from "./turn.ts";
 
 const freshThread = z.object({
   ephemeral: z.literal(true),
@@ -18,8 +18,6 @@ export async function startSession(
     ephemeral: true,
   });
   const threadId = thread.id;
-  let active: CodexTurn | undefined;
-  let closing: Promise<void> | undefined;
 
   async function unsubscribe() {
     if (client.stopped) return;
@@ -33,23 +31,7 @@ export async function startSession(
   }
 
   return {
-    async run(prompt, output) {
-      if (closing) throw new Error("Session is closed");
-      if (active) throw new Error("Session already has an active turn");
-      active = startTurn(client, threadId, prompt, output);
-      try {
-        return await active.result;
-      } finally {
-        active = undefined;
-      }
-    },
-    interrupt() {
-      return active?.interrupt() ?? Promise.resolve();
-    },
-    close() {
-      return (closing ??= active
-        ? active.result.then(unsubscribe, unsubscribe)
-        : unsubscribe());
-    },
+    startTurn: (prompt, schema) => startTurn(client, threadId, prompt, schema),
+    close: unsubscribe,
   };
 }
