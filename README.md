@@ -19,7 +19,8 @@ codex plugin add maniple@maniple
 
 The first command registers the marketplace. The second selects GitHub
 Latest at installation time, excluding drafts and prereleases. Publishing
-a new version leaves existing installations unchanged.
+a new version leaves existing installations unchanged. If Maniple is
+already installed, see [Update the Codex plugin](#update-the-codex-plugin).
 
 To pin a specific version, use the following commands instead. Replace
 `v0.2.0` with any [published release tag](https://github.com/AlexCawl/maniple/releases),
@@ -49,6 +50,33 @@ when working in a subdirectory. Try this request.
 
 > Use the Maniple workflow-authoring skill to create an issue_key workflow
 > that returns BUG-42 for issue number 42. Check its types.
+
+### Update the Codex plugin
+
+Finish active workflow runs before updating. If you registered the
+marketplace **without `--ref`**, update Maniple to the latest stable
+release with one command.
+
+```sh
+codex plugin marketplace upgrade maniple
+```
+
+If you registered **with `--ref`**, `marketplace upgrade` keeps the
+selected tag. To switch to the latest stable release, remove the
+marketplace registration and add it again without the pin.
+
+```sh
+codex plugin marketplace remove maniple
+codex plugin marketplace add AlexCawl/maniple
+codex plugin add maniple@maniple
+```
+
+You can now use `codex plugin marketplace upgrade maniple` for future
+updates. To pin a different version or roll back, use the same three
+commands with `--ref v0.2.0` on the `marketplace add` line, replacing
+`v0.2.0` with the desired tag.
+
+Check the installed version with `codex plugin list --marketplace maniple --json`.
 
 ### Check and refresh workflows
 
@@ -98,18 +126,7 @@ codex plugin remove maniple@maniple-local
 codex plugin marketplace remove maniple-local
 ```
 
-To switch between the default and a pin, upgrade, or roll back, finish
-active runs and remove the current registration. This also applies if
-you registered the marketplace before it used GitHub Latest.
-
-```sh
-codex plugin remove maniple@maniple
-codex plugin marketplace remove maniple
-```
-
-Repeat [installation](#install-the-codex-plugin) without `--ref` for the
-latest stable release or with `--ref` for a specific tag. To return to a
-local archive, use `maniple@maniple-local` in project overrides and
+To return to a local archive, use `maniple@maniple-local` in project overrides and
 `maniple-local` in the checker cache path.
 
 ## Try the example
