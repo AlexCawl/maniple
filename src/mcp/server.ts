@@ -6,6 +6,7 @@ import {
   type Tool,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import plugin from "#plugin" with { type: "json" };
 import type { RunRegistry } from "../runtime/runs.ts";
 import type { WorkflowMetadata } from "../sdk/workflow.ts";
 import type { WorkflowRegistry } from "./discovery.ts";
@@ -60,7 +61,7 @@ export function createServerFactory(
   tools.push(toTool(getRun), toTool(cancelRun));
   return () => {
     const server = new Server(
-      { name: "maniple", version: "0.2.1" },
+      { name: plugin.name, version: plugin.version },
       { capabilities: { tools: {} } },
     );
     server.setRequestHandler("tools/list", () => ({ tools }));

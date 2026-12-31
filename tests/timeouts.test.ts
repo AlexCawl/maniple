@@ -11,6 +11,13 @@ import {
 import type { HarnessSession } from "../src/harnesses/harness.ts";
 import { createRuntime, currentSignal } from "../src/runtime/runtime.ts";
 
+function runtimeWith(createSession: () => Promise<HarnessSession>) {
+  return createRuntime({
+    cwd: import.meta.dirname,
+    harness: { createSession },
+  });
+}
+
 const definition = {
   name: "check",
   description: "Check an issue",
@@ -142,14 +149,11 @@ test("a standalone workflow interrupts a command with a longer timeout", async (
 test("the workflow deadline includes automatic session cleanup", async (t) => {
   const gate = Promise.withResolvers<void>();
   const close = t.mock.fn(() => gate.promise);
-  const runtime = createRuntime({
-    cwd: import.meta.dirname,
-    harness: {
-      async createSession() {
-        return { run: async () => "unused", interrupt: async () => {}, close };
-      },
-    },
-  });
+  const runtime = runtimeWith(async () => ({
+    run: async () => "unused",
+    interrupt: async () => {},
+    close,
+  }));
   const check = workflow({
     ...definition,
     timeoutMs: 20,
@@ -165,14 +169,11 @@ test("the workflow deadline includes automatic session cleanup", async (t) => {
 
 test("timeout releases open sessions even when the workflow never settles", async (t) => {
   const close = t.mock.fn(async () => {});
-  const runtime = createRuntime({
-    cwd: import.meta.dirname,
-    harness: {
-      async createSession() {
-        return { run: async () => "unused", interrupt: async () => {}, close };
-      },
-    },
-  });
+  const runtime = runtimeWith(async () => ({
+    run: async () => "unused",
+    interrupt: async () => {},
+    close,
+  }));
   const check = workflow({
     ...definition,
     timeoutMs: 20,
@@ -191,10 +192,7 @@ test("late session handles close once without a prompt", async (t) => {
     () => agent("unexpected", { timeoutMs: 20 }),
   ]) {
     const opening = Promise.withResolvers<HarnessSession>();
-    const runtime = createRuntime({
-      cwd: import.meta.dirname,
-      harness: { createSession: () => opening.promise },
-    });
+    const runtime = runtimeWith(() => opening.promise);
     const run = t.mock.fn(async () => "unexpected");
     const close = t.mock.fn(async () => {});
     await assert.rejects(
@@ -215,18 +213,11 @@ test("an expired turn stays busy until its late reply and the session can be reu
     throw new Error("Interrupt refused");
   });
   const close = t.mock.fn(async () => {});
-  const runtime = createRuntime({
-    cwd: import.meta.dirname,
-    harness: {
-      async createSession() {
-        return {
-          run: async (prompt) => (prompt === "hold" ? gate.promise : prompt),
-          interrupt,
-          close,
-        };
-      },
-    },
-  });
+  const runtime = runtimeWith(async () => ({
+    run: async (prompt) => (prompt === "hold" ? gate.promise : prompt),
+    interrupt,
+    close,
+  }));
   await runtime.run(async () => {
     await using worker = await session({ timeoutMs: 1000 });
     await assert.rejects(worker.run("hold", { timeoutMs: 20 }), TimeoutError);
@@ -247,14 +238,11 @@ test("a timed workflow interrupts a borrowed session and a one-shot turn", async
   const reply = Promise.withResolvers<string>();
   const interrupt = t.mock.fn(async () => {});
   const close = t.mock.fn(async () => {});
-  const runtime = createRuntime({
-    cwd: import.meta.dirname,
-    harness: {
-      async createSession() {
-        return { run: () => reply.promise, interrupt, close };
-      },
-    },
-  });
+  const runtime = runtimeWith(async () => ({
+    run: () => reply.promise,
+    interrupt,
+    close,
+  }));
   await runtime.run(async () => {
     const worker = await session();
     const child = workflow({
@@ -274,14 +262,11 @@ test("a one-shot timeout includes asynchronous output validation", async (t) => 
   const interrupt = t.mock.fn(async () => {});
   const close = t.mock.fn(async () => {});
   const gate = Promise.withResolvers<boolean>();
-  const runtime = createRuntime({
-    cwd: import.meta.dirname,
-    harness: {
-      async createSession() {
-        return { run: async () => "42", interrupt, close };
-      },
-    },
-  });
+  const runtime = runtimeWith(async () => ({
+    run: async () => "42",
+    interrupt,
+    close,
+  }));
   await runtime.run(async () => {
     await assert.rejects(
       agent(

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import manifest from "#plugin" with { type: "json" };
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -15,7 +16,7 @@ test(
   async (t) => {
     const client = new Client({
       name: "maniple-integration",
-      version: "0.1.0",
+      version: manifest.version,
     });
     const transport = new StdioClientTransport({
       command: process.execPath,

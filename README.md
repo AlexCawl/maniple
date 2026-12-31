@@ -464,7 +464,7 @@ runs the plugin tests offline with npm blocked. Use macOS with
 ### Publish a Codex plugin release
 
 1. Choose an unused version such as `0.3.0` or `0.3.0-rc.1`. Update the
-   plugin manifest and the version reported by `src/mcp/server.ts`.
+   version in the [plugin manifest](plugins/maniple/.codex-plugin/plugin.json).
    Keep `.agents/plugins/marketplace.json` on `main` set to `latest`.
 2. Run `npm ci`, `npm run check`, `npm run build:release -- v0.3.0`,
    `node --test tests/plugin.integration.ts` and `npm run test:release`

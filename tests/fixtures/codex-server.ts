@@ -199,14 +199,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/start": {
       const thread = {
         id: `thread-${++count}`,
-        ephemeral: mode !== "persistent",
+        ephemeral: mode !== "persistent" && mode !== "invalid-and-reject-close",
         parentThreadId: mode === "parent" ? "parent" : null,
         forkedFromId: mode === "fork" ? "fork" : null,
         turns: mode === "history" ? [{}] : [],
       };
       send({ method: "thread/started", params: { thread } });
-      const instructionSources = [join(process.cwd(), "AGENTS.md")];
-      waiting.push({ id, result: { thread, instructionSources } });
+      waiting.push({ id, result: { thread } });
       if (mode === "parallel" && count === 1) break;
       while (waiting.length) send(waiting.pop());
       break;
@@ -234,7 +233,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "thread/unsubscribe": {
-      if (mode === "reject-close") {
+      if (mode === "reject-close" || mode === "invalid-and-reject-close") {
         send({ id, error: { code: -32000, message: "Close failed" } });
         break;
       }

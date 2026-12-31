@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import plugin from "#plugin" with { type: "json" };
 
 type Requests = {
   initialize: {
@@ -93,12 +94,11 @@ function serverReply(id: string | number, method: string) {
   }
 }
 
-export type CodexCommand = readonly [string, ...string[]];
 export type CodexClient = ReturnType<typeof createCodexClient>;
 
 export function createCodexClient(
   cwd: string,
-  [executable, ...args]: CodexCommand,
+  [executable, ...args]: readonly [string, ...string[]] = ["codex"],
 ) {
   const env = { ...process.env };
   delete env.CODEX_THREAD_ID;
@@ -210,8 +210,9 @@ export function createCodexClient(
     }
   }
 
+  const { name, version } = plugin;
   const ready = request("initialize", {
-    clientInfo: { name: "maniple", title: "Maniple", version: "0.1.0" },
+    clientInfo: { name, title: "Maniple", version },
     capabilities: null,
   })
     .then(() => send({ method: "initialized" }))

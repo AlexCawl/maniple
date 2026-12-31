@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 export const repository = "AlexCawl/maniple";
 export const marketplaceFile = ".agents/plugins/marketplace.json";
@@ -9,6 +9,10 @@ export const releaseDir = "dist/release";
 
 export function json(path: string) {
   return JSON.parse(readFileSync(path, "utf8"));
+}
+
+export function writeJson(path: string, value: object) {
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
 }
 
 export function releaseFor(tag: string) {

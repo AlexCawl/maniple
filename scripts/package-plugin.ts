@@ -1,13 +1,7 @@
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  cpSync,
-  mkdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { json, pluginFile, releaseFor } from "./release.ts";
+import { json, pluginFile, releaseFor, writeJson } from "./release.ts";
 
 export function launchManifest(marketplace: string, version: string) {
   // Native Codex launches stdio in the thread directory and leaves PLUGIN_ROOT literal.
@@ -60,16 +54,13 @@ export function buildPlugin() {
     { stdio: "inherit" },
   );
 
-  function manifest(file: string, value: object) {
-    writeFileSync(join(plugin, file), JSON.stringify(value, null, 2) + "\n");
-  }
-
-  manifest("package.json", {
+  writeJson(join(plugin, "package.json"), {
     name,
     version,
     type,
     engines,
     exports,
+    imports: { "#plugin": "./.codex-plugin/plugin.json" },
     dependencies,
   });
   const packages: Record<string, { dev?: boolean }> =
@@ -79,7 +70,10 @@ export function buildPlugin() {
       cpSync(path, join(plugin, path), { recursive: true });
   }
 
-  manifest(".mcp.json", launchManifest(marketplace.name, version));
+  writeJson(
+    join(plugin, ".mcp.json"),
+    launchManifest(marketplace.name, version),
+  );
 
   execFileSync("tar", ["-czf", `${root}.tar.gz`, "-C", "dist", release], {
     env: { ...process.env, COPYFILE_DISABLE: "1" },

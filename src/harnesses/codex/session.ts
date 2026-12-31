@@ -3,32 +3,21 @@ import type { HarnessSession } from "../harness.ts";
 import type { CodexClient } from "./client.ts";
 import { startTurn, type CodexTurn } from "./turn.ts";
 
-const freshSession = z.object({
-  thread: z.object({
-    ephemeral: z.literal(true),
-    parentThreadId: z.null(),
-    forkedFromId: z.null(),
-    turns: z.array(z.unknown()).length(0),
-  }),
-  instructionSources: z.array(z.string()).default([]),
+const freshThread = z.object({
+  ephemeral: z.literal(true),
+  parentThreadId: z.null(),
+  forkedFromId: z.null(),
+  turns: z.array(z.unknown()).length(0),
 });
-
-export interface SessionOptions {
-  onThreadStart?(info: {
-    id: string;
-    instructionSources: readonly string[];
-  }): void;
-}
 
 export async function startSession(
   client: CodexClient,
-  { onThreadStart }: SessionOptions,
 ): Promise<HarnessSession> {
-  const response = await client.request("thread/start", {
+  const { thread } = await client.request("thread/start", {
     cwd: client.cwd,
     ephemeral: true,
   });
-  const threadId = response.thread.id;
+  const threadId = thread.id;
   let active: CodexTurn | undefined;
   let closing: Promise<void> | undefined;
 
@@ -37,12 +26,10 @@ export async function startSession(
     await client.request("thread/unsubscribe", { threadId });
   }
 
-  try {
-    const { instructionSources } = freshSession.parse(response);
-    onThreadStart?.({ id: threadId, instructionSources });
-  } catch (error) {
-    await unsubscribe();
-    throw error;
+  const parsed = freshThread.safeParse(thread);
+  if (!parsed.success) {
+    await unsubscribe().catch(() => {});
+    throw parsed.error;
   }
 
   return {

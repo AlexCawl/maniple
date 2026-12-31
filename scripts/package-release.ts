@@ -8,7 +8,6 @@ import {
   readdirSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { buildPlugin, launchManifest } from "./package-plugin.ts";
@@ -18,6 +17,7 @@ import {
   metadata,
   releaseDir,
   stageRelease,
+  writeJson,
 } from "./release.ts";
 
 const [tag, ...options] = process.argv.slice(2);
@@ -28,16 +28,15 @@ using temp = mkdtempDisposableSync("dist/pack-");
 const plugin = join(temp.path, "plugin");
 cpSync(local, plugin, { recursive: true });
 
-function write(path: string, value: object) {
-  writeFileSync(path, JSON.stringify(value, null, 2) + "\n");
-}
-
 const packageFile = join(plugin, "package.json");
 const pkg = json(packageFile);
 assert.equal(pkg.name, "maniple");
 assert.equal(pkg.version, release.version);
-write(packageFile, { ...pkg, private: true, bundleDependencies: true });
-write(join(plugin, ".mcp.json"), launchManifest("maniple", release.version));
+writeJson(packageFile, { ...pkg, private: true, bundleDependencies: true });
+writeJson(
+  join(plugin, ".mcp.json"),
+  launchManifest("maniple", release.version),
+);
 
 rmSync(releaseDir, { recursive: true, force: true });
 mkdirSync(releaseDir);
@@ -66,5 +65,8 @@ for (const file of readdirSync(plugin, { recursive: true, encoding: "utf8" })) {
     );
   }
 }
-write(join(releaseDir, "maniple"), metadata(release, readFileSync(archive)));
+writeJson(
+  join(releaseDir, "maniple"),
+  metadata(release, readFileSync(archive)),
+);
 console.log(`Verified ${archive} and ${releaseDir}/maniple`);

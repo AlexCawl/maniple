@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import manifest from "#plugin" with { type: "json" };
 import { Client, ProtocolErrorCode } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { z } from "zod";
@@ -55,6 +56,7 @@ async function connect(
     diagnostics += chunk;
   });
   await client.connect(transport);
+  assert.equal(client.getServerVersion()?.version, manifest.version);
 
   async function call(name: string, args?: Record<string, unknown>) {
     const result = await client.callTool(

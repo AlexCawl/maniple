@@ -80,13 +80,22 @@ export function agent(
   return trackOperation(
     withDeadline("agent()", timeoutMs, currentSignal(), async (signal) => {
       const handle = await activeRun().createSession();
+      let reply;
       try {
         activeRun();
-        return await turn(handle, request, signal);
-      } finally {
-        await handle.close();
+        reply = await turn(handle, request, signal);
+      } catch (error) {
+        try {
+          await handle.close();
+        } catch {
+          // Preserve the original failure.
+        }
         signal.throwIfAborted();
+        throw error;
       }
+      await handle.close();
+      signal.throwIfAborted();
+      return reply;
     }),
   );
 }

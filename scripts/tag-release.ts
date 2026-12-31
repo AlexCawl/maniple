@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,7 @@ import {
   pluginFile,
   releaseFor,
   stageRelease,
+  writeJson,
 } from "./release.ts";
 
 function git(cwd: string, ...args: string[]) {
@@ -36,7 +37,7 @@ try {
     json(join(tree, pluginFile)),
     original,
   );
-  writeFileSync(file, JSON.stringify(marketplace, null, 2) + "\n");
+  writeJson(file, marketplace);
   git(
     tree,
     "commit",

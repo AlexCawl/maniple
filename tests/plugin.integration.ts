@@ -17,13 +17,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
+import manifest from "#plugin" with { type: "json" };
 
 const root = resolve(import.meta.dirname, "..");
 const releaseProfile = process.env.MANIPLE_TEST_RELEASE_PROFILE;
 const plugin = releaseProfile ? "maniple@maniple" : "maniple@maniple-local";
-const { version } = JSON.parse(
-  readFileSync(join(root, "plugins/maniple/.codex-plugin/plugin.json"), "utf8"),
-);
+const { version } = manifest;
 const release = `maniple-${version}`;
 const controls = ["maniple_cancel_run", "maniple_get_run"];
 

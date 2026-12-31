@@ -8,15 +8,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import manifest from "#plugin" with { type: "json" };
+import { createCodexClient } from "../src/harnesses/codex/client.ts";
 import { createCodexHarness } from "../src/harnesses/codex/codex.ts";
 import { agent, session, TimeoutError, z } from "../src/index.ts";
 import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
-function project(
-  mode = "normal",
-  options: Parameters<typeof createCodexHarness>[0] = {},
-) {
+function project(mode = "normal") {
   const resources = new AsyncDisposableStack();
   const directory = resources.use(
     mkdtempDisposableSync(join(tmpdir(), "maniple codex ")),
@@ -24,25 +23,25 @@ function project(
   const cwd = realpathSync(directory.path);
   const log = join(cwd, "messages.jsonl");
   const harness = resources.use(
-    createCodexHarness({
-      command: [
+    createCodexHarness((project) =>
+      createCodexClient(project, [
         process.execPath,
         join(import.meta.dirname, "fixtures", "codex-server.ts"),
         log,
         mode,
-      ],
-      ...options,
-    }),
+      ]),
+    ),
   );
   return {
     ...createRuntime({ cwd, harness }),
     harness,
     log,
-    messages() {
+    messages(method?: string) {
       return readFileSync(log, "utf8")
         .trim()
         .split("\n")
-        .map((line) => JSON.parse(line));
+        .map((line) => JSON.parse(line))
+        .filter((m) => !method || m.method === method);
     },
     [Symbol.asyncDispose]: () => resources.disposeAsync(),
   };
@@ -85,7 +84,11 @@ test("parallel sessions share one handshake and keep their own thread IDs", asyn
       id: 1,
       method: "initialize",
       params: {
-        clientInfo: { name: "maniple", title: "Maniple", version: "0.1.0" },
+        clientInfo: {
+          name: "maniple",
+          title: "Maniple",
+          version: manifest.version,
+        },
         capabilities: null,
       },
     },
@@ -123,10 +126,12 @@ test("failed initialization rejects all waiters before thread creation", async (
 });
 
 test("a missing executable propagates the spawn error", async () => {
-  await using runtime = project("normal", {
-    command: [join(import.meta.dirname, "missing-codex")],
+  await using harness = createCodexHarness((cwd) =>
+    createCodexClient(cwd, [join(cwd, "missing-codex")]),
+  );
+  await assert.rejects(harness.createSession({ cwd: import.meta.dirname }), {
+    code: "ENOENT",
   });
-  await assert.rejects(runtime.createSession(), { code: "ENOENT" });
 });
 
 test("a broken handshake rejects the pending session", async () => {
@@ -151,25 +156,28 @@ test("the harness stays bound to its first project and rejects use after disposa
   await assert.rejects(runtime.createSession(), /closed/);
 });
 
-test("each thread reports its project instructions before its first turn", async () => {
-  const ids: string[] = [];
-  await using runtime = project("normal", {
-    onThreadStart({ id, instructionSources }) {
-      assert.deepEqual(instructionSources, [join(runtime.cwd, "AGENTS.md")]);
-      ids.push(id);
-    },
-  });
+test("a one-shot call gets its own thread alongside a session", async () => {
+  await using runtime = project();
   await runtime.run(async () => {
     await using worker = await session();
-    assert.deepEqual(ids, ["thread-1"]);
     await worker.run("one");
     await agent("two");
+    await worker.run("three");
   }, {});
-  assert.deepEqual(ids, ["thread-1", "thread-2"]);
+  assert.deepEqual(
+    runtime.messages("turn/start").map((m) => m.params.threadId),
+    ["thread-1", "thread-2", "thread-1"],
+  );
 });
 
 test("rejected threads are released once without a prompt", async () => {
-  for (const mode of ["persistent", "parent", "fork", "history"]) {
+  for (const mode of [
+    "persistent",
+    "parent",
+    "fork",
+    "history",
+    "invalid-and-reject-close",
+  ]) {
     await using runtime = project(mode);
     await assert.rejects(
       runtime.run(() => agent("blocked"), {}),
@@ -224,7 +232,7 @@ test("a reused thread ignores late events and selects the final agent message", 
     assert.equal(await worker.run("late events"), "current");
     assert.equal(await worker.run("legacy"), "last");
   }, {});
-  const starts = runtime.messages().filter((m) => m.method === "turn/start");
+  const starts = runtime.messages("turn/start");
   assert.deepEqual(
     starts.map((m) => m.params),
     ["phases", "late events", "legacy"].map((text) => ({
@@ -250,7 +258,7 @@ test("Codex receives the input schema for one turn and the SDK validates the rep
       SyntaxError,
     );
   }, {});
-  const starts = runtime.messages().filter((m) => m.method === "turn/start");
+  const starts = runtime.messages("turn/start");
   const schema = z.toJSONSchema(output, { io: "input" });
   assert.deepEqual(
     starts.map((m) => m.params.outputSchema),
@@ -302,9 +310,7 @@ test("an immediate interrupt waits for the turn ID and sends one request per tur
   }
   assert.equal(await worker.run("retry"), "retry");
   await worker.close();
-  const requests = runtime
-    .messages()
-    .filter((m) => m.method === "turn/interrupt");
+  const requests = runtime.messages("turn/interrupt");
   assert.deepEqual(
     requests.map((m) => m.params),
     [
@@ -321,7 +327,7 @@ test("a turn completed before its start response needs no interrupt", async () =
   await worker.interrupt();
   assert.equal(await result, "done");
   await worker.close();
-  assert.ok(!runtime.messages().some((m) => m.method === "turn/interrupt"));
+  assert.equal(runtime.messages("turn/interrupt").length, 0);
 });
 
 test("interrupting one active thread leaves another running", async () => {
@@ -348,9 +354,7 @@ test("a turn timeout interrupts only the selected Codex thread", async (t) => {
     );
     assert.equal(await pending, "finished");
   }, {});
-  const interrupts = runtime
-    .messages()
-    .filter((m) => m.method === "turn/interrupt");
+  const interrupts = runtime.messages("turn/interrupt");
   assert.equal(interrupts.length, 1);
   assert.equal(interrupts[0].params.threadId, "thread-1");
 });
@@ -366,8 +370,7 @@ test("cancelling a run interrupts only its active agent and session turns", asyn
   }, {});
   const threads = (method: string) =>
     runtime
-      .messages()
-      .filter((message) => message.method === method)
+      .messages(method)
       .map((message) => message.params.threadId)
       .sort();
   await t.waitFor(() => assert.equal(threads("turn/start").length, 2));
@@ -401,11 +404,9 @@ test("a late Codex reply cannot resume a cancelled workflow", async (t) => {
     await agent("hold");
     next();
   }, {});
-  const received = (method: string) =>
-    runtime.messages().some((message) => message.method === method);
-  await t.waitFor(() => assert.ok(received("turn/start")));
+  await t.waitFor(() => assert.ok(runtime.messages("turn/start").length));
   runs.cancel(id);
-  await t.waitFor(() => assert.ok(received("turn/interrupt")));
+  await t.waitFor(() => assert.ok(runtime.messages("turn/interrupt").length));
   assert.deepEqual(runs.get(id), { status: "cancelling" });
   await runtime.run(() => agent("release"), {});
   await t.waitFor(() =>
@@ -456,6 +457,18 @@ test("close blocks new turns immediately and unsubscribes once after completion"
   );
 });
 
+test("one-shot calls report the turn error before a close error", async () => {
+  await using runtime = project("reject-close");
+  await runtime.run(async () => {
+    await assert.rejects(agent("failed"), /Model unavailable/);
+    await assert.rejects(agent("ok"), /Close failed/);
+  }, {});
+  assert.deepEqual(
+    runtime.messages("thread/unsubscribe").map((m) => m.params.threadId),
+    ["thread-1", "thread-2"],
+  );
+});
+
 test("cleanup reports a close error only to the caller that initiated it", async () => {
   await using runtime = project("reject-close");
   await runtime.run(async () => {
@@ -502,7 +515,7 @@ test("process exit rejects active turns and pending RPCs without masking the fai
   await assert.rejects(worker.run("late"), stopped);
   await assert.rejects(runtime.createSession(), stopped);
   await Promise.all([worker.close(), other.close()]);
-  assert.ok(!runtime.messages().some((m) => m.method === "thread/unsubscribe"));
+  assert.equal(runtime.messages("thread/unsubscribe").length, 0);
 });
 
 test("process exit during interruption rejects the interrupt and the turn", async () => {

@@ -2,6 +2,9 @@
   "name": "maniple",
   "private": true,
   "type": "module",
+  "imports": {
+    "#plugin": "./plugins/maniple/.codex-plugin/plugin.json"
+  },
   "engines": {
     "node": ">=24.12.0"
   },

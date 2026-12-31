@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { createCodexClient } from "../src/harnesses/codex/client.ts";
 import { createCodexHarness } from "../src/harnesses/codex/codex.ts";
 import { agent, session, workflow, z } from "../src/index.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
@@ -39,29 +40,30 @@ test(
   "local Codex loads project instructions and isolates conversations",
   { timeout: 180_000 },
   async (t) => {
-    const login = spawnSync("codex", ["login", "status"], { timeout: 10_000 });
-    if (login.error) {
-      throw new Error(
-        "Cannot run codex login status. Check that Codex CLI is on PATH.",
-        { cause: login.error },
-      );
-    }
-    assert.equal(
-      login.status,
-      0,
-      "Sign in with codex login before running this test",
-    );
+    execFileSync("codex", ["login", "status"], {
+      timeout: 10_000,
+      stdio: "pipe",
+    });
 
     const threads = new Set<string>();
-    await using harness = createCodexHarness({
-      onThreadStart({ id, instructionSources }) {
-        assert.ok(
-          instructionSources.includes(join(cwd, "AGENTS.md")),
-          "Codex did not load the project's AGENTS.md",
-        );
-        assert.ok(!threads.has(id), "Codex reused a thread ID");
-        threads.add(id);
-      },
+    await using harness = createCodexHarness((project) => {
+      const client = createCodexClient(project);
+      const { request } = client;
+      client.request = async (method, params) => {
+        const reply = await request(method, params);
+        if ("thread" in reply) {
+          const { thread, instructionSources } = reply;
+          assert.ok(
+            Array.isArray(instructionSources) &&
+              instructionSources.includes(join(cwd, "AGENTS.md")),
+            "Codex did not load the project's AGENTS.md",
+          );
+          assert.ok(!threads.has(thread.id), "Codex reused a thread ID");
+          threads.add(thread.id);
+        }
+        return reply;
+      };
+      return client;
     });
     // A test timeout can leave the workflow blocked on a server response.
     t.signal.addEventListener(
