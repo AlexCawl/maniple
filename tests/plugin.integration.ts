@@ -148,8 +148,6 @@ function app({ base, env }: ReturnType<typeof install>) {
       const { thread } = await request("thread/start", {
         cwd,
         ephemeral: true,
-        sandbox: "read-only",
-        approvalPolicy: "never",
       });
       const threadId = thread.id;
       async function status() {
@@ -226,7 +224,7 @@ test(
       manual.config,
       `[mcp_servers.maniple]
 command = "node"
-args = [${JSON.stringify(join(installed.path, "dist/mcp/stdio.js"))}, "--codex-read-only"]
+args = [${JSON.stringify(join(installed.path, "dist/mcp/stdio.js"))}]
 cwd = ${JSON.stringify(empty.cwd)}
 `,
     );
@@ -243,10 +241,7 @@ cwd = ${JSON.stringify(empty.cwd)}
     }
     const { transport } = installed.codex(empty.cwd, "mcp", "get", "maniple");
     assert.deepEqual(transport.env_vars, ["CODEX_HOME"]);
-    assert.deepEqual(transport.args.slice(-2), [
-      "--codex-plugin",
-      "--codex-read-only",
-    ]);
+    assert.equal(transport.args.at(-1), "--codex-plugin");
     await using client = app(installed);
     await client.initialize();
     for (const project of projects) {

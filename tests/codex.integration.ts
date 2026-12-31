@@ -54,8 +54,6 @@ test(
 
     const threads = new Set<string>();
     await using harness = createCodexHarness({
-      sandbox: "read-only",
-      approvalPolicy: "never",
       onThreadStart({ id, instructionSources }) {
         assert.ok(
           instructionSources.includes(join(cwd, "AGENTS.md")),

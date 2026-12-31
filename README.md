@@ -39,8 +39,9 @@ after installation. Agent calls still need access to the configured model.
 For an unreleased checkout, use the [local marketplace](#package-the-codex-plugin).
 
 **Review workflow imports before trusting a project.** Discovery executes
-module code on the host. The plugin requests read-only Codex threads with
-approval policy `never`. Workflow code and `exec()` retain host permissions.
+module code on the host. Plugin agents use the local Codex profile and project
+settings. They may edit files even when the calling chat is read-only.
+Workflow code and `exec()` retain host permissions.
 
 Open Codex at a project root explicitly trusted in your Codex profile.
 The plugin checks the exact directory against the user and effective
@@ -164,7 +165,7 @@ selects the project whose workflows the server loads.
 ```toml
 [mcp_servers.maniple]
 command = "node"
-args = ["/absolute/path/to/maniple/dist/mcp/stdio.js", "--codex-read-only"]
+args = ["/absolute/path/to/maniple/dist/mcp/stdio.js"]
 cwd = "/absolute/path/to/maniple/examples"
 ```
 
@@ -196,11 +197,9 @@ modules and their dependencies before listing tools. Top-level code,
 workflow bodies and `exec()` run with the server process's host permissions.
 Review them before connecting a client.
 
-`--codex-read-only` requests a read-only sandbox and approval policy
-`never` for every Codex thread. Maniple checks both settings before
-sending a prompt. This flag only applies to Codex threads. Without it,
-the adapter uses the local Codex profile's defaults. Workflow prompts
-and data passed to an agent go to the configured model.
+Codex selects the sandbox and approval policy from its local configuration.
+Set agent restrictions there. Workflow prompts and data passed to an agent
+go to the configured model.
 
 ## Workflows
 
@@ -530,10 +529,9 @@ This opt-in test uses three real model turns on your local Codex profile
 and counts toward its usage limits. It times out after 180 seconds.
 `npm test` and `npm run check` exclude it.
 
-The test starts two ephemeral threads in the repository root. Before sending
-a prompt on either thread, it checks that Codex loaded the root `AGENTS.md`
-and confirmed a read-only sandbox with approval policy `never`. These settings
-apply only to the test threads. The prompts request no tool use.
+The test starts two ephemeral threads in the repository root with your local
+Codex permissions. It checks that Codex loaded the root `AGENTS.md` before
+sending either thread a prompt. The prompts request no tool use.
 
 The first turn returns the project language and vision filename as structured
 data. The second must recall a random marker from the first. A fresh `agent()`

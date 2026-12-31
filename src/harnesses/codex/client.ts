@@ -2,18 +2,13 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 
-export interface ThreadOverrides {
-  sandbox?: "read-only";
-  approvalPolicy?: "never";
-}
-
 type Requests = {
   initialize: {
     clientInfo: { name: string; title: string; version: string };
     capabilities: null;
   };
   "config/read": { cwd: string; includeLayers: true; excludeOrigins: true };
-  "thread/start": { cwd: string; ephemeral: true } & ThreadOverrides;
+  "thread/start": { cwd: string; ephemeral: true };
   "turn/start": {
     threadId: string;
     input: [{ type: "text"; text: string; text_elements: [] }];
@@ -44,17 +39,8 @@ const responses = {
       }),
     ),
   }),
-  "thread/start": z.object({
-    sandbox: z.object({ type: z.string() }).optional(),
-    approvalPolicy: z.unknown().optional(),
-    instructionSources: z.array(z.string()).optional(),
-    thread: z.object({
-      id: z.string().min(1),
-      ephemeral: z.literal(true),
-      parentThreadId: z.null(),
-      forkedFromId: z.null(),
-      turns: z.array(z.unknown()).length(0),
-    }),
+  "thread/start": z.looseObject({
+    thread: z.looseObject({ id: z.string().min(1) }),
   }),
   "turn/start": z.object({ turn: z.object({ id: z.string().min(1) }) }),
   "turn/interrupt": z.object({}),
@@ -224,7 +210,20 @@ export function createCodexClient(
     }
   }
 
+  const ready = request("initialize", {
+    clientInfo: { name: "maniple", title: "Maniple", version: "0.1.0" },
+    capabilities: null,
+  })
+    .then(() => send({ method: "initialized" }))
+    .catch(async (error) => {
+      stop(error);
+      await closed;
+      throw error;
+    });
+
   return {
+    cwd,
+    ready,
     request,
     get stopped() {
       return stopped !== undefined;
@@ -236,9 +235,6 @@ export function createCodexClient(
       }
       listeners.set(threadId, listener);
       return () => listeners.delete(threadId);
-    },
-    notify(method: "initialized") {
-      send({ method });
     },
     [Symbol.asyncDispose]() {
       stop(new Error("Codex client is closed"));

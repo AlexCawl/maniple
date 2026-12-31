@@ -60,7 +60,8 @@ bounded retries and parallelism in TypeScript.
    separate project support. A manual server uses its own project SDK.
 
 2. Review all imports before reconnecting. Discovery runs module code with
-   host permissions. Read-only applies only to Codex threads.
+   host permissions. Agents use local Codex settings and may edit files
+   even when the calling chat is read-only.
 3. After creating or editing a workflow, tell the user to open a new Codex
    chat at the same root. The current chat keeps its original tools. Keep it
    open to finish or cancel existing runs. A new connection cannot look up

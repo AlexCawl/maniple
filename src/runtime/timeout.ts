@@ -1,3 +1,5 @@
+import { addAbortListener } from "node:events";
+
 export interface TimeoutOptions {
   readonly timeoutMs?: number;
 }
@@ -47,7 +49,7 @@ export function deadline(
 
 export async function withDeadline<T>(
   operation: string,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
   parent: AbortSignal | undefined,
   start: (signal: AbortSignal) => Promise<T>,
 ) {
@@ -56,19 +58,15 @@ export async function withDeadline<T>(
 }
 
 // Manual cancellation waits for cleanup. A deadline must also bound unresponsive work.
-export async function waitForResult<T>(
+export function waitForResult<T>(
   work: Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
   const expired = Promise.withResolvers<never>();
-  const onAbort = () => {
+  const listener = addAbortListener(signal, () => {
     if (signal.reason instanceof TimeoutError) expired.reject(signal.reason);
-  };
-  if (signal.aborted) onAbort();
-  else signal.addEventListener("abort", onAbort, { once: true });
-  try {
-    return await Promise.race([work, expired.promise]);
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
+  });
+  return Promise.race([work, expired.promise]).finally(() =>
+    listener[Symbol.dispose](),
+  );
 }

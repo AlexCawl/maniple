@@ -406,42 +406,48 @@ test("a server restart discards completed results", async (t) => {
 });
 
 test(
-  "the read-only MCP option rejects a writable Codex thread before prompting",
+  "manual and plugin servers leave agent and session permissions to Codex",
   { skip: process.platform === "win32" },
   async (t) => {
     using dir = project();
     dir.write(
       "review.ts",
       `
-      import { agent } from "${sdk}";
+      import { agent, session } from "${sdk}";
       export default workflow({
         name: "review", description: "Review", input: z.object({}),
-        run: () => agent("Unexpected prompt"),
+        async run() {
+          await using worker = await session();
+          return agent(await worker.run("ok"));
+        },
       });
     `,
     );
     writeFileSync(
       join(dir.cwd, "codex"),
-      '#!/bin/sh\nexec "$NODE" "$FIXTURE" messages.jsonl writable "$@"\n',
+      '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" normal "$@"\n',
       { mode: 0o755 },
     );
-    await using mcp = await connect(dir.cwd, {
-      args: ["--codex-read-only"],
-      env: {
-        PATH: dir.cwd,
-        NODE: process.execPath,
-        FIXTURE: join(import.meta.dirname, "fixtures", "codex-server.ts"),
-      },
-    });
-    const id = await mcp.start("review");
-    assert.deepEqual(await mcp.waitForResult(t, id), {
-      status: "failed",
-      error: "Codex did not confirm a read-only sandbox",
-    });
-    const log = readFileSync(join(dir.cwd, "messages.jsonl"), "utf8");
-    assert.match(log, /"sandbox":"read-only"/);
-    assert.match(log, /"approvalPolicy":"never"/);
-    assert.doesNotMatch(log, /turn\/start/);
+    for (const args of [[], ["--codex-plugin"]]) {
+      const path = join(dir.cwd, args.length ? "plugin.jsonl" : "manual.jsonl");
+      await using mcp = await connect(dir.cwd, {
+        args,
+        env: {
+          PATH: dir.cwd,
+          NODE: process.execPath,
+          FIXTURE: join(import.meta.dirname, "fixtures", "codex-server.ts"),
+          LOG: path,
+        },
+      });
+      const id = await mcp.start("review");
+      assert.deepEqual(await mcp.waitForResult(t, id), {
+        status: "completed",
+        result: "ok",
+      });
+      const log = readFileSync(path, "utf8");
+      assert.equal(log.match(/"thread\/start"/g)?.length, 2);
+      assert.doesNotMatch(log, /"sandbox"|"approvalPolicy"/);
+    }
   },
 );
 

@@ -1,8 +1,19 @@
+import { z } from "zod";
 import type { HarnessSession } from "../harness.ts";
-import type { CodexClient, ThreadOverrides } from "./client.ts";
+import type { CodexClient } from "./client.ts";
 import { startTurn, type CodexTurn } from "./turn.ts";
 
-export interface SessionOptions extends ThreadOverrides {
+const freshSession = z.object({
+  thread: z.object({
+    ephemeral: z.literal(true),
+    parentThreadId: z.null(),
+    forkedFromId: z.null(),
+    turns: z.array(z.unknown()).length(0),
+  }),
+  instructionSources: z.array(z.string()).default([]),
+});
+
+export interface SessionOptions {
   onThreadStart?(info: {
     id: string;
     instructionSources: readonly string[];
@@ -11,35 +22,24 @@ export interface SessionOptions extends ThreadOverrides {
 
 export async function startSession(
   client: CodexClient,
-  cwd: string,
-  { sandbox, approvalPolicy, onThreadStart }: SessionOptions,
+  { onThreadStart }: SessionOptions,
 ): Promise<HarnessSession> {
   const response = await client.request("thread/start", {
-    cwd,
+    cwd: client.cwd,
     ephemeral: true,
-    sandbox,
-    approvalPolicy,
   });
-  const { thread } = response;
+  const threadId = response.thread.id;
   let active: CodexTurn | undefined;
   let closing: Promise<void> | undefined;
 
   async function unsubscribe() {
     if (client.stopped) return;
-    await client.request("thread/unsubscribe", { threadId: thread.id });
+    await client.request("thread/unsubscribe", { threadId });
   }
 
   try {
-    if (sandbox === "read-only" && response.sandbox?.type !== "readOnly") {
-      throw new Error("Codex did not confirm a read-only sandbox");
-    }
-    if (approvalPolicy && response.approvalPolicy !== approvalPolicy) {
-      throw new Error("Codex did not confirm the requested approval policy");
-    }
-    onThreadStart?.({
-      id: thread.id,
-      instructionSources: response.instructionSources ?? [],
-    });
+    const { instructionSources } = freshSession.parse(response);
+    onThreadStart?.({ id: threadId, instructionSources });
   } catch (error) {
     await unsubscribe();
     throw error;
@@ -49,7 +49,7 @@ export async function startSession(
     async run(prompt, output) {
       if (closing) throw new Error("Session is closed");
       if (active) throw new Error("Session already has an active turn");
-      active = startTurn(client, thread.id, prompt, output);
+      active = startTurn(client, threadId, prompt, output);
       try {
         return await active.result;
       } finally {

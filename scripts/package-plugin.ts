@@ -27,7 +27,6 @@ await import(pathToFileURL(join(home, '${entry}')));`;
           bootstrap,
           "--",
           "--codex-plugin",
-          "--codex-read-only",
         ],
         env_vars: ["CODEX_HOME"],
       },

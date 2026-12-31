@@ -1,5 +1,6 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 
+import { addAbortListener } from "node:events";
 import type { z } from "zod";
 import type { HarnessSession } from "../harnesses/harness.ts";
 import {
@@ -12,6 +13,7 @@ import {
   TimeoutError,
   type TimeoutOptions,
   waitForResult,
+  withDeadline,
 } from "../runtime/timeout.ts";
 
 interface StructuredPrompt<Schema extends z.ZodType = z.ZodType> {
@@ -40,11 +42,10 @@ async function turn(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  function interrupt() {
+  const listener = addAbortListener(signal, () => {
     // Keep waiting for the actual turn outcome if the interrupt RPC fails.
     void handle.interrupt().catch(() => {});
-  }
-  signal.addEventListener("abort", interrupt, { once: true });
+  });
   let reply: string;
   try {
     reply =
@@ -52,7 +53,7 @@ async function turn(
         ? await handle.run(request)
         : await handle.run(request.prompt, request.output);
   } finally {
-    signal.removeEventListener("abort", interrupt);
+    listener[Symbol.dispose]();
   }
   signal.throwIfAborted();
   if (typeof request === "string") return reply;
@@ -64,20 +65,6 @@ async function turn(
   return result;
 }
 
-async function runAgent(
-  request: string | StructuredPrompt,
-  signal: AbortSignal,
-) {
-  const handle = await activeRun().createSession();
-  try {
-    activeRun();
-    return await turn(handle, request, signal);
-  } finally {
-    await handle.close();
-    signal.throwIfAborted();
-  }
-}
-
 export function agent(
   prompt: string,
   options?: TimeoutOptions,
@@ -86,20 +73,27 @@ export function agent<S extends z.ZodType>(
   request: StructuredPrompt<S>,
   options?: TimeoutOptions,
 ): Promise<z.output<S>>;
-export async function agent(
+export function agent(
   request: string | StructuredPrompt,
-  options: TimeoutOptions = {},
+  { timeoutMs }: TimeoutOptions = {},
 ) {
-  using limit = deadline("agent()", options.timeoutMs, currentSignal());
-  return await trackOperation(
-    waitForResult(runAgent(request, limit.signal), limit.signal),
+  return trackOperation(
+    withDeadline("agent()", timeoutMs, currentSignal(), async (signal) => {
+      const handle = await activeRun().createSession();
+      try {
+        activeRun();
+        return await turn(handle, request, signal);
+      } finally {
+        await handle.close();
+        signal.throwIfAborted();
+      }
+    }),
   );
 }
 
-export async function session(options: TimeoutOptions = {}): Promise<Session> {
-  using limit = deadline("session()", options.timeoutMs, currentSignal());
-  return await trackOperation(
-    waitForResult(openSession(limit.signal), limit.signal),
+export function session({ timeoutMs }: TimeoutOptions = {}): Promise<Session> {
+  return trackOperation(
+    withDeadline("session()", timeoutMs, currentSignal(), openSession),
   );
 }
 
@@ -154,8 +148,7 @@ async function openSession(opening: AbortSignal): Promise<Session> {
     return (closing ??= releaseSession());
   }
 
-  sessions.defer(() => {
-    if (!closing || signal.aborted) return close();
-  });
+  // An explicit close reports its own error. Cleanup only waits for it.
+  sessions.defer(() => (closing ? closing.catch(() => {}) : close()));
   return { run, close, [Symbol.asyncDispose]: close };
 }

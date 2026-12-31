@@ -16,7 +16,7 @@ One marketplace installation SHALL provide the `workflow-authoring` skill, its r
 - **AND** setup creates no project files beyond the requested workflow sources
 
 ### Requirement: Project activation
-The plugin SHALL automatically expose only the current trusted project's workflows. It SHALL preserve read-only Codex threads with approval policy `never` and respect explicit disablement.
+The plugin SHALL automatically expose only the current trusted project's workflows. It SHALL respect explicit disablement and use the local Codex sandbox and approval policy.
 
 #### Scenario: Run the starter in a trusted project
 - **WHEN** a trusted project contains the starter and has no Maniple dependency or project MCP configuration
@@ -27,6 +27,10 @@ The plugin SHALL automatically expose only the current trusted project's workflo
 #### Scenario: Untrusted, unknown or disabled project
 - **WHEN** project identity or trust cannot be confirmed, or the plugin server is explicitly disabled
 - **THEN** the plugin imports no project code and exposes no project workflows
+
+#### Scenario: Plugin agents use project defaults
+- **WHEN** a trusted project calls `agent()` or `session()` through the plugin
+- **THEN** Codex selects the sandbox and approval policy from its local configuration
 
 ### Requirement: Bundled SDK
 Plugin workflows SHALL resolve `"maniple"` to the SDK used by the running plugin, independent of the project's dependencies.

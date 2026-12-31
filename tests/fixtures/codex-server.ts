@@ -188,6 +188,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     case "initialized":
       break;
+    case "config/read": {
+      const config = {
+        projects: { [message.params.cwd]: { trust_level: "trusted" } },
+      };
+      const user = { name: { type: "user", profile: null }, config };
+      send({ id, result: { config, layers: [user] } });
+      break;
+    }
     case "thread/start": {
       const thread = {
         id: `thread-${++count}`,
@@ -197,23 +205,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         turns: mode === "history" ? [{}] : [],
       };
       send({ method: "thread/started", params: { thread } });
-      const settings =
-        mode === "missing-policy"
-          ? {}
-          : {
-              sandbox: {
-                type:
-                  message.params.sandbox === "read-only" && mode !== "writable"
-                    ? "readOnly"
-                    : "workspaceWrite",
-              },
-              approvalPolicy:
-                mode === "approvals-enabled"
-                  ? "on-request"
-                  : message.params.approvalPolicy,
-              instructionSources: [join(process.cwd(), "AGENTS.md")],
-            };
-      waiting.push({ id, result: { thread, ...settings } });
+      const instructionSources = [join(process.cwd(), "AGENTS.md")];
+      waiting.push({ id, result: { thread, instructionSources } });
       if (mode === "parallel" && count === 1) break;
       while (waiting.length) send(waiting.pop());
       break;
@@ -241,6 +234,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "thread/unsubscribe": {
+      if (mode === "reject-close") {
+        send({ id, error: { code: -32000, message: "Close failed" } });
+        break;
+      }
       if (held.has(message.params.threadId)) {
         send({ id, error: { code: -32000, message: "Turn still active" } });
         break;

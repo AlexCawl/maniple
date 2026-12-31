@@ -121,10 +121,6 @@ test("each launcher executes only its installed server and forwards plugin flags
       env: { PATH: process.env.PATH, CODEX_HOME: temp.path },
       encoding: "utf8",
     });
-    assert.deepEqual(JSON.parse(output), [
-      name,
-      "--codex-plugin",
-      "--codex-read-only",
-    ]);
+    assert.deepEqual(JSON.parse(output), [name, "--codex-plugin"]);
   }
 });

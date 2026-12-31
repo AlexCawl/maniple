@@ -19,7 +19,7 @@ test(
     });
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [resolve(root, "dist/mcp/stdio.js"), "--codex-read-only"],
+      args: [resolve(root, "dist/mcp/stdio.js")],
       cwd: resolve(root, "examples"),
       env: process.env.CODEX_HOME ? { CODEX_HOME: process.env.CODEX_HOME } : {},
     });

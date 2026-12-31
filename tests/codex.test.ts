@@ -13,72 +13,70 @@ import { agent, session, TimeoutError, z } from "../src/index.ts";
 import { createRunRegistry } from "../src/runtime/runs.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
-function project() {
-  const directory = mkdtempDisposableSync(join(tmpdir(), "maniple codex "));
+function project(
+  mode = "normal",
+  options: Parameters<typeof createCodexHarness>[0] = {},
+) {
+  const resources = new AsyncDisposableStack();
+  const directory = resources.use(
+    mkdtempDisposableSync(join(tmpdir(), "maniple codex ")),
+  );
   const cwd = realpathSync(directory.path);
   const log = join(cwd, "messages.jsonl");
+  const harness = resources.use(
+    createCodexHarness({
+      command: [
+        process.execPath,
+        join(import.meta.dirname, "fixtures", "codex-server.ts"),
+        log,
+        mode,
+      ],
+      ...options,
+    }),
+  );
   return {
-    cwd,
+    ...createRuntime({ cwd, harness }),
+    harness,
     log,
-    harness(
-      mode = "normal",
-      options: Parameters<typeof createCodexHarness>[0] = {},
-    ) {
-      return createCodexHarness({
-        ...options,
-        command: [
-          process.execPath,
-          join(import.meta.dirname, "fixtures", "codex-server.ts"),
-          log,
-          mode,
-        ],
-      });
-    },
     messages() {
       return readFileSync(log, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line));
     },
-    [Symbol.dispose]: () => directory.remove(),
+    [Symbol.asyncDispose]: () => resources.disposeAsync(),
   };
 }
 
 test("a run without sessions never starts Codex", async () => {
-  using dir = project();
-  {
-    await using harness = dir.harness();
-    const runtime = createRuntime({ cwd: dir.cwd, harness });
-    assert.equal(await runtime.run(async () => "done", {}), "done");
-  }
-  assert.equal(existsSync(dir.log), false);
+  await using runtime = project();
+  assert.equal(await runtime.run(async () => "done", {}), "done");
+  assert.equal(existsSync(runtime.log), false);
 });
 
 test("parallel sessions share one handshake and keep their own thread IDs", async (t) => {
-  using dir = project();
+  await using runtime = project("parallel");
   const env = process.env;
   t.after(() => {
     process.env = env;
   });
   process.env = {
     ...env,
-    CODEX_HOME: join(dir.cwd, "profile"),
+    CODEX_HOME: join(runtime.cwd, "profile"),
     CODEX_THREAD_ID: "parent",
     CODEX_SESSION_ID: "parent",
   };
 
-  await using harness = dir.harness("parallel");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
   await runtime.run(async () => {
     const [first, second] = await Promise.all([session(), session()]);
     await first.close();
     await second.close();
   }, {});
 
-  assert.deepEqual(dir.messages(), [
+  assert.deepEqual(runtime.messages(), [
     {
       args: ["app-server", "--stdio"],
-      cwd: dir.cwd,
+      cwd: runtime.cwd,
       localProfile: true,
       parentThread: false,
       parentSession: false,
@@ -95,12 +93,12 @@ test("parallel sessions share one handshake and keep their own thread IDs", asyn
     {
       id: 2,
       method: "thread/start",
-      params: { cwd: dir.cwd, ephemeral: true },
+      params: { cwd: runtime.cwd, ephemeral: true },
     },
     {
       id: 3,
       method: "thread/start",
-      params: { cwd: dir.cwd, ephemeral: true },
+      params: { cwd: runtime.cwd, ephemeral: true },
     },
     { id: 4, method: "thread/unsubscribe", params: { threadId: "thread-1" } },
     { id: 5, method: "thread/unsubscribe", params: { threadId: "thread-2" } },
@@ -110,15 +108,13 @@ test("parallel sessions share one handshake and keep their own thread IDs", asyn
 });
 
 test("failed initialization rejects all waiters before thread creation", async () => {
-  using dir = project();
-  await using harness = dir.harness("reject");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("reject");
   await Promise.all([
     assert.rejects(runtime.createSession(), /Initialization failed/),
     assert.rejects(runtime.createSession(), /Initialization failed/),
   ]);
   assert.deepEqual(
-    dir
+    runtime
       .messages()
       .slice(1)
       .map((m) => m.method),
@@ -127,62 +123,42 @@ test("failed initialization rejects all waiters before thread creation", async (
 });
 
 test("a missing executable propagates the spawn error", async () => {
-  using dir = project();
-  await using harness = createCodexHarness({
-    command: [join(dir.cwd, "missing-codex")],
+  await using runtime = project("normal", {
+    command: [join(import.meta.dirname, "missing-codex")],
   });
-  await assert.rejects(harness.createSession({ cwd: dir.cwd }), {
-    code: "ENOENT",
-  });
+  await assert.rejects(runtime.createSession(), { code: "ENOENT" });
 });
 
 test("a broken handshake rejects the pending session", async () => {
-  using dir = project();
   for (const [mode, error] of [
     ["disconnect", /closed stdout/],
     ["malformed", /Invalid Codex App Server message/],
   ] as const) {
-    await using harness = dir.harness(mode);
-    await assert.rejects(harness.createSession({ cwd: dir.cwd }), error);
+    await using runtime = project(mode);
+    await assert.rejects(runtime.createSession(), error);
   }
 });
 
 test("the harness stays bound to its first project and rejects use after disposal", async () => {
-  using dir = project();
-  const harness = dir.harness();
-  try {
-    const first = await harness.createSession({ cwd: dir.cwd });
-    await first.close();
-    await assert.rejects(
-      harness.createSession({ cwd: tmpdir() }),
-      /single project/,
-    );
-  } finally {
-    await harness[Symbol.asyncDispose]();
-  }
-  await assert.rejects(harness.createSession({ cwd: dir.cwd }), /closed/);
+  await using runtime = project();
+  const first = await runtime.createSession();
+  await first.close();
+  await assert.rejects(
+    runtime.harness.createSession({ cwd: tmpdir() }),
+    /single project/,
+  );
+  await runtime.harness[Symbol.asyncDispose]();
+  await assert.rejects(runtime.createSession(), /closed/);
 });
 
-test("only fresh ephemeral threads are accepted", async () => {
-  using dir = project();
-  for (const mode of ["persistent", "parent", "fork", "history"]) {
-    await using harness = dir.harness(mode);
-    await assert.rejects(harness.createSession({ cwd: dir.cwd }), z.ZodError);
-  }
-});
-
-test("read-only overrides apply to every thread before its first turn", async () => {
-  using dir = project();
+test("each thread reports its project instructions before its first turn", async () => {
   const ids: string[] = [];
-  await using harness = dir.harness("normal", {
-    sandbox: "read-only",
-    approvalPolicy: "never",
+  await using runtime = project("normal", {
     onThreadStart({ id, instructionSources }) {
-      assert.deepEqual(instructionSources, [join(dir.cwd, "AGENTS.md")]);
+      assert.deepEqual(instructionSources, [join(runtime.cwd, "AGENTS.md")]);
       ids.push(id);
     },
   });
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
   await runtime.run(async () => {
     await using worker = await session();
     assert.deepEqual(ids, ["thread-1"]);
@@ -190,35 +166,27 @@ test("read-only overrides apply to every thread before its first turn", async ()
     await agent("two");
   }, {});
   assert.deepEqual(ids, ["thread-1", "thread-2"]);
-  const starts = dir.messages().filter((m) => m.method === "thread/start");
-  for (const { params } of starts) {
-    assert.equal(params.sandbox, "read-only");
-    assert.equal(params.approvalPolicy, "never");
-  }
 });
 
-test("unconfirmed permissions release the thread before sending a prompt", async () => {
-  for (const mode of ["missing-policy", "writable", "approvals-enabled"]) {
-    using dir = project();
-    await using harness = dir.harness(mode, {
-      sandbox: "read-only",
-      approvalPolicy: "never",
-    });
-    const runtime = createRuntime({ cwd: dir.cwd, harness });
+test("rejected threads are released once without a prompt", async () => {
+  for (const mode of ["persistent", "parent", "fork", "history"]) {
+    await using runtime = project(mode);
     await assert.rejects(
       runtime.run(() => agent("blocked"), {}),
-      /did not confirm/,
+      z.ZodError,
     );
-    const messages = dir.messages();
-    assert.ok(!messages.some((m) => m.method === "turn/start"));
-    assert.equal(messages.at(-1).method, "thread/unsubscribe");
+    const sent = runtime.messages().filter((m) => m.params?.threadId);
+    assert.deepEqual(
+      sent.map((m) => m.method),
+      ["thread/unsubscribe"],
+      mode,
+    );
+    assert.equal(sent[0].params.threadId, "thread-1");
   }
 });
 
 test("parallel turns keep their replies when the second thread finishes first", async () => {
-  using dir = project();
-  await using harness = dir.harness("interleaved");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("interleaved");
   const replies = await runtime.run(async () => {
     const first = await session();
     const second = await session();
@@ -228,9 +196,7 @@ test("parallel turns keep their replies when the second thread finishes first", 
 });
 
 test("a malformed turn completion rejects only the affected thread", async () => {
-  using dir = project();
-  await using harness = dir.harness("interleaved");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("interleaved");
   await runtime.run(async () => {
     const first = await session();
     const second = await session();
@@ -243,9 +209,7 @@ test("a malformed turn completion rejects only the affected thread", async () =>
 });
 
 test("a turn receives notifications sent before its start response", async () => {
-  using dir = project();
-  await using harness = dir.harness("early");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("early");
   assert.equal(
     await runtime.run(() => agent("early reply"), {}),
     "early reply",
@@ -253,16 +217,14 @@ test("a turn receives notifications sent before its start response", async () =>
 });
 
 test("a reused thread ignores late events and selects the final agent message", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project();
   await runtime.run(async () => {
     await using worker = await session();
     assert.equal(await worker.run("phases"), "final");
     assert.equal(await worker.run("late events"), "current");
     assert.equal(await worker.run("legacy"), "last");
   }, {});
-  const starts = dir.messages().filter((m) => m.method === "turn/start");
+  const starts = runtime.messages().filter((m) => m.method === "turn/start");
   assert.deepEqual(
     starts.map((m) => m.params),
     ["phases", "late events", "legacy"].map((text) => ({
@@ -273,9 +235,7 @@ test("a reused thread ignores late events and selects the final agent message", 
 });
 
 test("Codex receives the input schema for one turn and the SDK validates the reply", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project();
   const output = z
     .object({ approved: z.boolean() })
     .transform(async (value) => value.approved);
@@ -290,7 +250,7 @@ test("Codex receives the input schema for one turn and the SDK validates the rep
       SyntaxError,
     );
   }, {});
-  const starts = dir.messages().filter((m) => m.method === "turn/start");
+  const starts = runtime.messages().filter((m) => m.method === "turn/start");
   const schema = z.toJSONSchema(output, { io: "input" });
   assert.deepEqual(
     starts.map((m) => m.params.outputSchema),
@@ -299,9 +259,7 @@ test("Codex receives the input schema for one turn and the SDK validates the rep
 });
 
 test("failed, interrupted and incomplete turns reject and release the thread", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project();
   await runtime.run(async () => {
     await using worker = await session();
     await assert.rejects(worker.run("reject start"), /Start refused/);
@@ -313,11 +271,9 @@ test("failed, interrupted and incomplete turns reject and release the thread", a
 });
 
 test("server requests receive denials without consuming a pending RPC or blocking the turn", async () => {
-  using dir = project();
-  await using harness = dir.harness("approvals");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("approvals");
   assert.equal(await runtime.run(() => agent("check"), {}), "continued");
-  const messages = dir.messages();
+  const messages = runtime.messages();
   const start = messages.find((m) => m.method === "turn/start");
   assert.deepEqual(
     messages.filter((m) => m.result || m.error),
@@ -334,9 +290,8 @@ test("server requests receive denials without consuming a pending RPC or blockin
 });
 
 test("an immediate interrupt waits for the turn ID and sends one request per turn", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const worker = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project();
+  const worker = await runtime.createSession();
   await worker.interrupt();
   for (let i = 0; i < 2; i++) {
     const result = assert.rejects(worker.run("hold"), { name: "AbortError" });
@@ -347,7 +302,9 @@ test("an immediate interrupt waits for the turn ID and sends one request per tur
   }
   assert.equal(await worker.run("retry"), "retry");
   await worker.close();
-  const requests = dir.messages().filter((m) => m.method === "turn/interrupt");
+  const requests = runtime
+    .messages()
+    .filter((m) => m.method === "turn/interrupt");
   assert.deepEqual(
     requests.map((m) => m.params),
     [
@@ -358,21 +315,19 @@ test("an immediate interrupt waits for the turn ID and sends one request per tur
 });
 
 test("a turn completed before its start response needs no interrupt", async () => {
-  using dir = project();
-  await using harness = dir.harness("early");
-  const worker = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project("early");
+  const worker = await runtime.createSession();
   const result = worker.run("done");
   await worker.interrupt();
   assert.equal(await result, "done");
   await worker.close();
-  assert.ok(!dir.messages().some((m) => m.method === "turn/interrupt"));
+  assert.ok(!runtime.messages().some((m) => m.method === "turn/interrupt"));
 });
 
 test("interrupting one active thread leaves another running", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const first = await harness.createSession({ cwd: dir.cwd });
-  const second = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project();
+  const first = await runtime.createSession();
+  const second = await runtime.createSession();
   const other = first.run("hold");
   const cancelled = assert.rejects(second.run("hold"), { name: "AbortError" });
   await Promise.all([second.interrupt(), cancelled]);
@@ -382,9 +337,7 @@ test("interrupting one active thread leaves another running", async () => {
 });
 
 test("a turn timeout interrupts only the selected Codex thread", async (t) => {
-  using dir = project();
-  await using harness = dir.harness();
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project();
   await runtime.run(async () => {
     await using worker = await session();
     await using other = await session();
@@ -395,7 +348,7 @@ test("a turn timeout interrupts only the selected Codex thread", async (t) => {
     );
     assert.equal(await pending, "finished");
   }, {});
-  const interrupts = dir
+  const interrupts = runtime
     .messages()
     .filter((m) => m.method === "turn/interrupt");
   assert.equal(interrupts.length, 1);
@@ -403,9 +356,7 @@ test("a turn timeout interrupts only the selected Codex thread", async (t) => {
 });
 
 test("cancelling a run interrupts only its active agent and session turns", async (t) => {
-  using dir = project();
-  await using harness = dir.harness();
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project();
   const runs = createRunRegistry(runtime);
   const next = t.mock.fn();
   const first = runs.start(async () => {
@@ -414,7 +365,7 @@ test("cancelling a run interrupts only its active agent and session turns", asyn
     next();
   }, {});
   const threads = (method: string) =>
-    dir
+    runtime
       .messages()
       .filter((message) => message.method === method)
       .map((message) => message.params.threadId)
@@ -443,9 +394,7 @@ test("cancelling a run interrupts only its active agent and session turns", asyn
 });
 
 test("a late Codex reply cannot resume a cancelled workflow", async (t) => {
-  using dir = project();
-  await using harness = dir.harness("reject-interrupt");
-  const runtime = createRuntime({ cwd: dir.cwd, harness });
+  await using runtime = project("reject-interrupt");
   const runs = createRunRegistry(runtime);
   const next = t.mock.fn();
   const id = runs.start(async () => {
@@ -453,7 +402,7 @@ test("a late Codex reply cannot resume a cancelled workflow", async (t) => {
     next();
   }, {});
   const received = (method: string) =>
-    dir.messages().some((message) => message.method === method);
+    runtime.messages().some((message) => message.method === method);
   await t.waitFor(() => assert.ok(received("turn/start")));
   runs.cancel(id);
   await t.waitFor(() => assert.ok(received("turn/interrupt")));
@@ -466,12 +415,11 @@ test("a late Codex reply cannot resume a cancelled workflow", async (t) => {
 });
 
 test("the turn outcome is independent of the interrupt RPC result", async () => {
-  using dir = project();
   for (const mode of ["finish-after-interrupt", "reject-interrupt"]) {
-    await using harness = dir.harness(mode);
-    const worker = await harness.createSession({ cwd: dir.cwd });
+    await using runtime = project(mode);
+    const worker = await runtime.createSession();
     const result = worker.run("hold");
-    const other = await harness.createSession({ cwd: dir.cwd });
+    const other = await runtime.createSession();
     if (mode === "reject-interrupt") {
       await assert.rejects(worker.interrupt(), /Interrupt refused/);
     } else {
@@ -485,10 +433,9 @@ test("the turn outcome is independent of the interrupt RPC result", async () => 
 });
 
 test("close blocks new turns immediately and unsubscribes once after completion", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const worker = await harness.createSession({ cwd: dir.cwd });
-  const other = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project();
+  const worker = await runtime.createSession();
+  const other = await runtime.createSession();
   const result = worker.run("hold");
   const closing = worker.close();
   assert.equal(worker.close(), closing);
@@ -500,7 +447,7 @@ test("close blocks new turns immediately and unsubscribes once after completion"
   await assert.rejects(worker.run("after close"), /closed/);
   await worker.interrupt();
   await other.close();
-  const methods = dir
+  const methods = runtime
     .messages()
     .filter((m) => m.params?.threadId === "thread-1");
   assert.deepEqual(
@@ -509,11 +456,22 @@ test("close blocks new turns immediately and unsubscribes once after completion"
   );
 });
 
+test("cleanup reports a close error only to the caller that initiated it", async () => {
+  await using runtime = project("reject-close");
+  await runtime.run(async () => {
+    const worker = await session();
+    await assert.rejects(worker.close(), /Close failed/);
+  }, {});
+  await assert.rejects(
+    runtime.run(() => session(), {}),
+    /Close failed/,
+  );
+});
+
 test("a closing session can still interrupt its turn and release an absent thread", async () => {
-  using dir = project();
   for (const mode of ["notSubscribed", "notLoaded"]) {
-    await using harness = dir.harness(mode);
-    const worker = await harness.createSession({ cwd: dir.cwd });
+    await using runtime = project(mode);
+    const worker = await runtime.createSession();
     const result = assert.rejects(worker.run("hold"), { name: "AbortError" });
     const closing = worker.close();
     await Promise.all([result, closing, worker.interrupt()]);
@@ -521,25 +479,20 @@ test("a closing session can still interrupt its turn and release an absent threa
 });
 
 test("disposing the harness rejects active turns and lets sessions close locally", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const worker = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project();
+  const worker = await runtime.createSession();
   const pending = assert.rejects(worker.run("hold"), /Codex client is closed/);
-  const idle = await harness.createSession({ cwd: dir.cwd });
-  await Promise.all([harness[Symbol.asyncDispose](), pending]);
+  const idle = await runtime.createSession();
+  await Promise.all([runtime.harness[Symbol.asyncDispose](), pending]);
   await Promise.all([worker.close(), idle.close()]);
-  await assert.rejects(
-    harness.createSession({ cwd: dir.cwd }),
-    /harness is closed/,
-  );
+  await assert.rejects(runtime.createSession(), /harness is closed/);
 });
 
 test("process exit rejects active turns and pending RPCs without masking the failure on close", async () => {
-  using dir = project();
-  await using harness = dir.harness();
-  const worker = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project();
+  const worker = await runtime.createSession();
   const pending = worker.run("hold");
-  const other = await harness.createSession({ cwd: dir.cwd });
+  const other = await runtime.createSession();
   const stopped = /Codex App Server (closed stdout|exited)/;
   await Promise.all([
     assert.rejects(pending, stopped),
@@ -547,15 +500,14 @@ test("process exit rejects active turns and pending RPCs without masking the fai
     assert.rejects(other.interrupt(), stopped),
   ]);
   await assert.rejects(worker.run("late"), stopped);
-  await assert.rejects(harness.createSession({ cwd: dir.cwd }), stopped);
+  await assert.rejects(runtime.createSession(), stopped);
   await Promise.all([worker.close(), other.close()]);
-  assert.ok(!dir.messages().some((m) => m.method === "thread/unsubscribe"));
+  assert.ok(!runtime.messages().some((m) => m.method === "thread/unsubscribe"));
 });
 
 test("process exit during interruption rejects the interrupt and the turn", async () => {
-  using dir = project();
-  await using harness = dir.harness("exit-on-interrupt");
-  const worker = await harness.createSession({ cwd: dir.cwd });
+  await using runtime = project("exit-on-interrupt");
+  const worker = await runtime.createSession();
   const stopped = /Codex App Server (closed stdout|exited)/;
   await Promise.all([
     assert.rejects(worker.run("hold"), stopped),

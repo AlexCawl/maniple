@@ -16,21 +16,14 @@ import { createServerFactory } from "./server.ts";
 globalThis.console = new Console(process.stderr);
 
 const { values } = parseArgs({
-  options: {
-    "codex-read-only": { type: "boolean" },
-    "codex-plugin": { type: "boolean" },
-  },
+  options: { "codex-plugin": { type: "boolean" } },
 });
 const cwd = process.cwd();
 const plugin = values["codex-plugin"];
 const workflows = plugin
   ? await discoverPluginWorkflows(cwd)
   : await discoverWorkflows(cwd);
-await using harness = createCodexHarness(
-  plugin || values["codex-read-only"]
-    ? { sandbox: "read-only", approvalPolicy: "never" }
-    : {},
-);
+await using harness = createCodexHarness();
 const runs = createRunRegistry(createRuntime({ cwd, harness }));
 const createServer = createServerFactory(workflows, runs);
 if (plugin) {

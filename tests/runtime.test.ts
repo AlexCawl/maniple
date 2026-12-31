@@ -31,7 +31,7 @@ test("MCP looks for workflows relative to the project root", () => {
   );
 });
 
-test("the registry defers validation and snapshots the result after session cleanup", async (t) => {
+test("the registry defers validation and waits for a pending session close", async (t) => {
   const cleanup = Promise.withResolvers<void>();
   const close = t.mock.fn(() => cleanup.promise);
   const runtime = createRuntime({
@@ -54,7 +54,8 @@ test("the registry defers validation and snapshots the result after session clea
     description: "Open a session",
     input: z.object({}).refine(validate),
     async run() {
-      await session();
+      const worker = await session();
+      void worker.close();
       return result;
     },
   });
@@ -66,6 +67,7 @@ test("the registry defers validation and snapshots the result after session clea
   assert.deepEqual(runs.get(id), { status: "running" });
   cleanup.resolve();
   await t.waitFor(() => assert.equal(runs.get(id)?.status, "completed"));
+  assert.equal(close.mock.callCount(), 1);
   result.count++;
   assert.deepEqual(runs.get(id), { status: "completed", result: { count: 1 } });
 });
