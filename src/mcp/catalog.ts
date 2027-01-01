@@ -11,7 +11,10 @@ import {
   type WorkflowList,
 } from "./discovery.ts";
 
-type Listener = () => Promise<void> | void;
+type Listener = (changes: {
+  tools: boolean;
+  resources: boolean;
+}) => Promise<void> | void;
 const debounceMs = 50;
 
 export interface WorkflowCatalog extends WorkflowList, AsyncDisposable {
@@ -67,7 +70,13 @@ export async function watchWorkflows(
   const roots = new Set([cwd, home]);
   let watchers = new DisposableStack();
   const listeners = new Set<Listener>();
-  let current: WorkflowList = { tools: [], workflows: new Map() };
+  const empty: WorkflowList = {
+    tools: [],
+    workflows: new Map(),
+    resources: [],
+    contents: new Map(),
+  };
+  let current = empty;
   let closed = false;
   let timer: NodeJS.Timeout | undefined;
 
@@ -103,7 +112,7 @@ export async function watchWorkflows(
       console.error(
         `Maniple skipped discovery. Codex did not confirm trust for ${cwd}.`,
       );
-      await publish({ tools: [], workflows: new Map() });
+      await publish(empty);
     }
 
     if (watchError) throw watchError;
@@ -112,12 +121,13 @@ export async function watchWorkflows(
 
   async function publish(next: WorkflowList) {
     if (closed) return;
-    const notify = !isDeepStrictEqual(current.tools, next.tools);
+    const tools = !isDeepStrictEqual(current.tools, next.tools);
+    const resources = !isDeepStrictEqual(current.resources, next.resources);
     current = next;
-    if (notify) {
+    if (tools || resources) {
       for (const listener of listeners) {
         try {
-          await listener();
+          await listener({ tools, resources });
         } catch (error) {
           console.error(error);
         }
@@ -147,6 +157,12 @@ export async function watchWorkflows(
     },
     get tools() {
       return current.tools;
+    },
+    get resources() {
+      return current.resources;
+    },
+    get contents() {
+      return current.contents;
     },
     subscribe(listener) {
       listeners.add(listener);

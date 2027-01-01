@@ -41,7 +41,9 @@ For an unreleased checkout, use the [local marketplace](#package-the-codex-plugi
 **Review workflow imports before trusting a project.** Discovery executes
 module code on the host. Plugin agents use the local Codex profile and project
 settings. They may edit files even when the calling chat is read-only.
-Workflow code and `exec()` retain host permissions.
+Workflow code and `exec()` retain host permissions. Connected MCP clients
+can [read the source and documentation](#inspect-workflows-over-mcp) of
+visible project and user workflows. Keep secrets out of both files.
 
 Open Codex at a project root explicitly trusted in your Codex profile.
 The plugin checks the exact directory against the user and effective
@@ -462,6 +464,28 @@ Legacy clients receive the notification directly. Implementation-only
 edits need no list update. A fresh `tools/list` works without a subscription.
 
 The server routes console logs to stderr. Reserve stdout for MCP messages.
+
+### Inspect workflows over MCP
+
+Both plugin and manual servers support `resources/list` and `resources/read`.
+Use them to inspect these read-only resources without running a workflow.
+
+- `maniple://docs/sdk` provides the [bundled SDK guide](plugins/maniple/skills/workflow-authoring/references/sdk.md)
+  and examples offline, even when no tools are visible.
+- `maniple://workflows/{name}/source` returns the active TypeScript entry file.
+- `maniple://workflows/{name}/docs` returns its optional Markdown companion.
+  Replace `.ts` with `.md` in the same directory. Maniple skips symlinks.
+
+The URI uses the declared name. If `code-review.ts` declares `review`,
+`maniple://workflows/review/source` returns `code-review.ts` and
+`maniple://workflows/review/docs` returns `code-review.md` when present.
+A project override hides both user files, even if it has no Markdown.
+If the plugin cannot confirm project trust, only the SDK guide remains.
+
+Resources refresh with the tools. A failed edit in a trusted project
+leaves the last valid source and documentation available. After a text-only
+edit, read the resource again. Its URI stays the same and no list change
+notification is sent.
 
 ### Results and errors
 

@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import {
   ProtocolError,
   ProtocolErrorCode,
+  ResourceNotFoundError,
   Server,
   type CallToolResult,
   type McpRequestContext,
@@ -12,6 +14,20 @@ import type { WorkflowCatalog } from "./catalog.ts";
 import { createInteractions } from "./interactions.ts";
 
 const json = z.json();
+const instructions =
+  "Before each task, check for a matching Maniple workflow even if not requested. Run it only if all actions are in scope. To create, edit, or debug workflows, use the workflow-authoring skill. If unavailable, read the MCP resource maniple://docs/sdk";
+const guide = {
+  uri: "maniple://docs/sdk",
+  name: "Maniple SDK guide",
+  mimeType: "text/markdown",
+};
+const guideText = readFileSync(
+  new URL(
+    "../skills/workflow-authoring/references/sdk.md",
+    import.meta.resolve("#plugin"),
+  ),
+  "utf8",
+);
 
 function resultPayload(value: unknown) {
   try {
@@ -56,16 +72,39 @@ export function createServerFactory(
     const server = new Server(
       { name: plugin.name, version: plugin.version },
       {
-        capabilities: { tools: { listChanged: true } },
+        instructions,
+        capabilities: {
+          tools: { listChanged: true },
+          resources: { listChanged: true },
+        },
         requestState: { verify: calls.verify },
       },
     );
     if (era === "legacy") calls.bindLegacy(server);
-    const unsubscribe = catalog.subscribe(() => server.sendToolListChanged());
+    const unsubscribe = catalog.subscribe(async ({ tools, resources }) => {
+      await Promise.all([
+        tools && server.sendToolListChanged(),
+        resources && server.sendResourceListChanged(),
+      ]);
+    });
     server.onclose = () => {
       unsubscribe();
       calls.close();
     };
+    server.setRequestHandler("resources/list", () => ({
+      resources: [guide, ...catalog.resources],
+    }));
+    server.setRequestHandler("resources/templates/list", () => ({
+      resourceTemplates: [],
+    }));
+    server.setRequestHandler("resources/read", ({ params: { uri } }) => {
+      const content =
+        uri === guide.uri
+          ? { uri, mimeType: guide.mimeType, text: guideText }
+          : catalog.contents.get(uri);
+      if (!content) throw new ResourceNotFoundError(uri);
+      return { contents: [content] };
+    });
     server.setRequestHandler("tools/list", () => ({ tools: catalog.tools }));
     server.setRequestHandler("tools/call", ({ params }, { mcpReq }) => {
       mcpReq.signal.throwIfAborted();

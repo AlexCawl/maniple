@@ -1,9 +1,14 @@
-import { readdir, realpath } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import { readdir, readFile, realpath } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Tool } from "@modelcontextprotocol/server";
+import type {
+  Resource,
+  TextResourceContents,
+  Tool,
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { toolDetails, type Workflow } from "../sdk/workflow.ts";
 
@@ -11,6 +16,8 @@ type DiscoveredWorkflow = Workflow<z.ZodType, unknown>;
 export interface WorkflowList {
   workflows: ReadonlyMap<string, DiscoveredWorkflow>;
   tools: Tool[];
+  resources: Resource[];
+  contents: ReadonlyMap<string, TextResourceContents>;
 }
 
 const metadata = toolDetails.extend({
@@ -185,6 +192,26 @@ async function workflowFiles(root: string, source: string) {
     .sort();
 }
 
+function captureSources(version: string) {
+  const sources = new Map<string, string>();
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  // An entry may already have loaded as another workflow's dependency.
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      const result = nextLoad(url, context);
+      const { source } = result;
+      if (url.endsWith(`.ts?maniple=${version}`) && source !== undefined) {
+        sources.set(
+          url,
+          typeof source === "string" ? source : decoder.decode(source),
+        );
+      }
+      return result;
+    },
+  });
+  return { sources, [Symbol.dispose]: () => hooks.deregister() };
+}
+
 let revision = 0;
 
 export async function discoverWorkflows(
@@ -193,7 +220,17 @@ export async function discoverWorkflows(
 ): Promise<WorkflowList> {
   const workflows = new Map<string, DiscoveredWorkflow>();
   const tools: Tool[] = [];
+  const resources: Resource[] = [];
+  const contents = new Map<string, TextResourceContents>();
+  function addResource(name: string, kind: "source" | "docs", text: string) {
+    const uri = `maniple://workflows/${name}/${kind}`;
+    const mimeType = kind === "source" ? "text/typescript" : "text/markdown";
+    resources.push({ uri, name: `${name} ${kind}`, mimeType });
+    contents.set(uri, { uri, mimeType, text });
+  }
+
   const version = String(++revision);
+  using loaded = captureSources(version);
   for (const root of new Set([cwd, home])) {
     const sources = new Map<string, string>();
     const files = await workflowFiles(
@@ -201,6 +238,7 @@ export async function discoverWorkflows(
       root === cwd ? "project" : "user home",
     );
     for (const path of files) {
+      if ((await realpath(path)) !== path) continue;
       const url = pathToFileURL(path);
       url.searchParams.set("maniple", version);
       const { default: workflow } = await import(url.href);
@@ -217,7 +255,22 @@ export async function discoverWorkflows(
       if (workflows.has(name)) continue;
       tools.push(tool);
       workflows.set(name, workflow);
+      const source = loaded.sources.get(url.href);
+      if (source === undefined)
+        throw new Error(`Missing workflow source for ${path}`);
+      addResource(name, "source", source);
+      const docs = path.slice(0, -3) + ".md";
+      if (
+        lstatSync(docs, { throwIfNoEntry: false })?.isFile() &&
+        (await realpath(docs)) === docs
+      ) {
+        const text = await readFile(docs, {
+          encoding: "utf8",
+          flag: constants.O_RDONLY | constants.O_NOFOLLOW,
+        });
+        addResource(name, "docs", text);
+      }
     }
   }
-  return { workflows, tools };
+  return { workflows, tools, resources, contents };
 }

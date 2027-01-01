@@ -6,7 +6,9 @@ description: Create, edit or debug a Maniple TypeScript workflow in .agents/mani
 # Write a Maniple workflow
 
 Work at the trusted project root opened in Codex. Check existing workflows
-for names and conventions. The plugin includes the SDK and compiler.
+for names and conventions. See the [SDK guide](references/sdk.md) or
+read `maniple://docs/sdk` over MCP for complete examples. The plugin
+includes the SDK and compiler.
 Create only requested workflow sources. Leave project settings, dependencies
 and any manual MCP registration intact. If tools are missing, check
 `codex mcp get maniple --json` at that root. Respect disabled servers.
@@ -20,6 +22,14 @@ user-wide workflow. Both run in the calling project's working directory.
 Check both locations for the declared name. Project definitions override
 user definitions. Duplicates within one directory fail validation.
 Preserve the tool name and input contract unless a change is requested.
+
+Connected MCP clients can read active project and user workflows at
+`maniple://workflows/{name}/source` and optional documentation at
+`maniple://workflows/{name}/docs` without invoking the tool. Keep secrets
+out of both files. Use the declared name in URIs. If `code-review.ts`
+declares `review`, its source is at `maniple://workflows/review/source`.
+Only a regular sibling `code-review.md` supplies
+`maniple://workflows/review/docs`. A project override hides both user files.
 
 For migrations, move the requested files and helpers from the old
 `.agents/workflows/` directory to `.agents/maniple/`. The server ignores

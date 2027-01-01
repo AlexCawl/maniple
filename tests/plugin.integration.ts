@@ -25,6 +25,7 @@ const releaseProfile = process.env.MANIPLE_TEST_RELEASE_PROFILE;
 const plugin = releaseProfile ? "maniple@maniple" : "maniple@maniple-local";
 const { version } = manifest;
 const release = `maniple-${version}`;
+const guide = "maniple://docs/sdk";
 
 function write(file: string, content: string) {
   mkdirSync(dirname(file), { recursive: true });
@@ -181,6 +182,15 @@ function app({ base, env }: ReturnType<typeof install>) {
         server,
         status,
         call,
+        uris: server.resources.map(({ uri }: { uri: string }) => uri).sort(),
+        async read(uri: string) {
+          const { contents } = await request("mcpServer/resource/read", {
+            threadId,
+            server: "maniple",
+            uri,
+          });
+          return contents;
+        },
         async [Symbol.asyncDispose]() {
           await request("thread/unsubscribe", { threadId });
         },
@@ -251,6 +261,7 @@ cwd = ${JSON.stringify(empty.cwd)}
         project === disabled ? "disabled" : "connected",
       );
       assert.deepEqual(Object.keys(server.tools), []);
+      assert.deepEqual(connection.uris, project === disabled ? [] : [guide]);
       assert.equal(existsSync(join(project.cwd, "imported")), false);
     }
   },
@@ -307,6 +318,10 @@ test(
       await using connection = await client.open(cwd);
       const names = cwd === project.cwd ? ["project", "user"] : ["user"];
       assert.deepEqual(Object.keys(connection.server.tools).sort(), names);
+      assert.deepEqual(connection.uris, [
+        guide,
+        ...names.map((name) => `maniple://workflows/${name}/source`),
+      ]);
       for (const value of names) {
         assert.deepEqual(await connection.call(value, { tag: "run" }), {
           tag: "run",
@@ -378,8 +393,17 @@ test(
     await client.initialize();
     await using empty = await client.open(cwd);
     assert.deepEqual(Object.keys(empty.server.tools), []);
+    assert.deepEqual(empty.uris, [guide]);
+    const text = readFileSync(
+      join(installed.path, "skills/workflow-authoring/references/sdk.md"),
+      "utf8",
+    );
+    assert.deepEqual(await empty.read(guide), [
+      { uri: guide, mimeType: "text/markdown", text },
+    ]);
 
     const file = join(workflows, "revision.ts");
+    write(join(workflows, "revision.md"), "# Revision");
     write(
       file,
       `
@@ -403,6 +427,19 @@ test(
       `Open chat after creation: ${JSON.stringify(Object.keys((await empty.status()).tools))}`,
     );
     await using first = await client.open(cwd);
+    const docs = "maniple://workflows/revision/docs";
+    const source = "maniple://workflows/revision/source";
+    assert.deepEqual(first.uris, [guide, docs, source]);
+    assert.deepEqual(await first.read(docs), [
+      { uri: docs, mimeType: "text/markdown", text: "# Revision" },
+    ]);
+    assert.deepEqual(await first.read(source), [
+      {
+        uri: source,
+        mimeType: "text/typescript",
+        text: readFileSync(file, "utf8"),
+      },
+    ]);
     assert.deepEqual(first.server.tools.revision.inputSchema.required, [
       "original",
     ]);

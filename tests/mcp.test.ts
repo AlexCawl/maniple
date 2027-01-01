@@ -17,6 +17,7 @@ import manifest from "#plugin" with { type: "json" };
 import {
   Client,
   ProtocolErrorCode,
+  ResourceNotFoundError,
   type ClientOptions,
 } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -26,6 +27,10 @@ import { discoverWorkflows, workflowDirectory } from "../src/mcp/discovery.ts";
 
 const entry = join(import.meta.dirname, "../src/mcp/stdio.ts");
 const sdk = new URL("../src/index.ts", import.meta.url).href;
+const guide = "maniple://docs/sdk";
+const reviewSource = "maniple://workflows/review/source";
+const reviewDocs = "maniple://workflows/review/docs";
+const modern = { versionNegotiation: { mode: { pin: "2026-07-28" } } };
 
 function project() {
   const dir = mkdtempDisposableSync(join(tmpdir(), "maniple mcp "));
@@ -38,10 +43,9 @@ function project() {
     discover: () => discoverWorkflows(cwd, cwd),
     write(file: string, source: string) {
       mkdirSync(directory, { recursive: true });
-      writeFileSync(
-        join(directory, file),
-        `import { workflow, z } from "${sdk}";\n${source}`,
-      );
+      const text = `import { workflow, z } from "${sdk}";\n${source}`;
+      writeFileSync(join(directory, file), text);
+      return text;
     },
     [Symbol.dispose]: () => dir.remove(),
   };
@@ -454,6 +458,20 @@ test(
   },
 );
 
+function codexEnv(cwd: string, log: string) {
+  writeFileSync(
+    join(cwd, "codex"),
+    '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" commands "$@"\n',
+    { mode: 0o755 },
+  );
+  return {
+    PATH: cwd,
+    NODE: process.execPath,
+    FIXTURE: join(import.meta.dirname, "fixtures", "codex-server.ts"),
+    LOG: log,
+  };
+}
+
 test(
   "manual and plugin servers preserve Codex approvals for a read-only hint",
   { skip: process.platform === "win32" },
@@ -473,11 +491,6 @@ test(
       });
     `,
     );
-    writeFileSync(
-      join(dir.cwd, "codex"),
-      '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" commands "$@"\n',
-      { mode: 0o755 },
-    );
     for (const args of [[], ["--codex-plugin"]]) {
       const path = join(dir.cwd, args.length ? "plugin.jsonl" : "manual.jsonl");
       await using mcp = await connect(dir.cwd, {
@@ -488,12 +501,7 @@ test(
             mode: args.length ? "legacy" : { pin: "2026-07-28" },
           },
         },
-        env: {
-          PATH: dir.cwd,
-          NODE: process.execPath,
-          FIXTURE: join(import.meta.dirname, "fixtures", "codex-server.ts"),
-          LOG: path,
-        },
+        env: codexEnv(dir.cwd, path),
       });
       const questions: string[] = [];
       assert.partialDeepStrictEqual((await mcp.client.listTools()).tools[0], {
@@ -688,6 +696,139 @@ function tool(name: string, value: string) {
   });`;
 }
 
+test("the published source matches the entry first imported by another workflow", async () => {
+  using dir = project();
+  dir.write("a.ts", `import "./b.ts";\n${tool("outer", "outer")}`);
+  const original = dir.write(
+    "b.ts",
+    `import { writeFileSync } from "node:fs";
+     writeFileSync(import.meta.filename, "throw new Error('Already imported')");
+     ${tool("review", "original")}`,
+  );
+  await using catalog = await watchWorkflows(dir.cwd, undefined, dir.cwd);
+  assert.equal(await catalog.workflows.get("review")?.({}), "original");
+  assert.equal(catalog.contents.get(reviewSource)?.text, original);
+});
+
+async function assertText(client: Client, uri: string, text: string) {
+  const mimeType = uri.endsWith("/source")
+    ? "text/typescript"
+    : "text/markdown";
+  assert.deepEqual((await client.readResource({ uri })).contents, [
+    { uri, mimeType, text },
+  ]);
+}
+
+async function assertMissing(client: Client, uri: string) {
+  await assert.rejects(
+    client.readResource({ uri }),
+    new ResourceNotFoundError(uri),
+  );
+}
+
+async function resourceUris(client: Client) {
+  return (await client.listResources()).resources.map(({ uri }) => uri);
+}
+
+test("manual and plugin discovery publish instructions and the SDK guide without workflows", async () => {
+  using dir = project();
+  const text = readFileSync(
+    new URL(
+      "../skills/workflow-authoring/references/sdk.md",
+      import.meta.resolve("#plugin"),
+    ),
+    "utf8",
+  );
+  assert.match(text, /```ts\n[\s\S]*from "maniple"/);
+  for (const options of [undefined, modern]) {
+    for (const args of [[], ["--codex-plugin"]]) {
+      await using mcp = await connect(dir.cwd, {
+        client: options,
+        args,
+        env: { PATH: dir.cwd },
+      });
+      const { client } = mcp;
+      const instructions = client.getInstructions();
+      assert.equal(
+        instructions,
+        "Before each task, check for a matching Maniple workflow even if not requested. Run it only if all actions are in scope. To create, edit, or debug workflows, use the workflow-authoring skill. If unavailable, read the MCP resource maniple://docs/sdk",
+      );
+      assert.ok(instructions.length <= 250);
+      assert.equal(
+        client.getServerCapabilities()?.resources?.listChanged,
+        true,
+      );
+      assert.deepEqual((await client.listTools()).tools, []);
+      assert.deepEqual(
+        (await client.listResourceTemplates()).resourceTemplates,
+        [],
+      );
+      assert.deepEqual(await resourceUris(client), [guide]);
+      await assertText(client, guide, text);
+    }
+  }
+});
+
+test("resource reads expose only the named workflow and regular sibling without invoking it", async () => {
+  using dir = project();
+  const marker = join(dir.cwd, "ran");
+  const entry = dir.write(
+    "code-review.ts",
+    `import { writeFileSync } from "node:fs";
+    export default workflow({
+      name: "review", description: "Review changes", input: z.object({}),
+      run(): void { writeFileSync(${JSON.stringify(marker)}, "unexpected execution"); },
+    });`,
+  );
+  const text = "# Review – unpublished in listings\n";
+  writeFileSync(join(dir.directory, "code-review.md"), text);
+  dir.write("another.ts", tool("another", "Other workflow"));
+  mkdirSync(join(dir.directory, "helpers"));
+  dir.write("helpers/hidden.ts", tool("hidden", "private"));
+  symlinkSync(
+    join(dir.directory, "helpers/hidden.ts"),
+    join(dir.directory, "hidden.ts"),
+  );
+  symlinkSync(
+    join(dir.directory, "code-review.md"),
+    join(dir.directory, "another.md"),
+  );
+
+  await using mcp = await connect(dir.cwd);
+  const { client } = mcp;
+  const { resources } = await client.listResources();
+  assert.deepEqual(
+    resources.map(({ uri, mimeType }) => [uri, mimeType]),
+    [
+      [guide, "text/markdown"],
+      ["maniple://workflows/another/source", "text/typescript"],
+      [reviewSource, "text/typescript"],
+      [reviewDocs, "text/markdown"],
+    ],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(resources),
+    /unexpected execution|unpublished in listings|private/,
+  );
+  assert.deepEqual(
+    (await client.listResourceTemplates()).resourceTemplates,
+    [],
+  );
+  await assertText(client, reviewSource, entry);
+  await assertText(client, reviewDocs, text);
+  for (const uri of [
+    "maniple://workflows/code-review/source",
+    "maniple://workflows/another/docs",
+    "maniple://workflows/hidden/source",
+    "maniple://workflows/helpers/hidden.ts",
+    "maniple://workflows/../package.json",
+    `${reviewSource}?file=hidden.ts`,
+    sdk,
+  ])
+    await assertMissing(client, uri);
+  assert.equal(existsSync(marker), false);
+});
+
 test("project names override user workflows without hiding invalid user files", async () => {
   using dir = project();
   using home = project();
@@ -775,7 +916,118 @@ test("losing project trust clears both sources before importing any edits", asyn
   assert.equal(existsSync(marker), true);
 });
 
-const modern = { versionNegotiation: { mode: { pin: "2026-07-28" } } };
+test(
+  "plugin trust loss revokes previously readable project and user resources",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    using dir = project();
+    using home = project();
+    dir.write("code-review.ts", tool("review", "project"));
+    writeFileSync(join(dir.directory, "code-review.md"), "Project review");
+    home.write("shared.ts", tool("shared", "user"));
+    writeFileSync(join(home.directory, "shared.md"), "User workflow");
+    await using mcp = await connect(dir.cwd, {
+      args: ["--codex-plugin"],
+      env: {
+        ...codexEnv(dir.cwd, join(dir.cwd, "log")),
+        HOME: home.cwd,
+        USERPROFILE: home.cwd,
+      },
+    });
+    const { client } = mcp;
+    const uris = [
+      reviewSource,
+      reviewDocs,
+      "maniple://workflows/shared/source",
+      "maniple://workflows/shared/docs",
+    ];
+    assert.deepEqual(await resourceUris(client), [guide, ...uris]);
+    for (const uri of uris) await client.readResource({ uri });
+    rmSync(join(dir.cwd, "codex"));
+    writeFileSync(join(dir.directory, "code-review.md"), "Edit");
+    await t.waitFor(async () =>
+      assert.deepEqual((await client.listTools()).tools, []),
+    );
+    assert.deepEqual(await resourceUris(client), [guide]);
+    for (const uri of uris) await assertMissing(client, uri);
+    await client.readResource({ uri: guide });
+  },
+);
+
+for (const mode of ["legacy", "modern"]) {
+  test(`${mode} clients receive independent tool and resource list changes`, async (t) => {
+    using dir = project();
+    using home = project();
+    const user = home.write("user.ts", tool("review", "user"));
+    writeFileSync(join(home.directory, "user.md"), "User guide");
+    await using mcp = await connect(dir.cwd, {
+      client: mode === "modern" ? modern : undefined,
+      env: { HOME: home.cwd, USERPROFILE: home.cwd },
+    });
+    const { client } = mcp;
+    const changes = { tools: 0, resources: 0 };
+    client.setNotificationHandler("notifications/tools/list_changed", () => {
+      changes.tools++;
+    });
+    client.setNotificationHandler(
+      "notifications/resources/list_changed",
+      () => {
+        changes.resources++;
+      },
+    );
+    const subscription =
+      mode === "modern"
+        ? await client.listen({
+            toolsListChanged: true,
+            resourcesListChanged: true,
+          })
+        : undefined;
+    const wait = (tools: number, resources: number) =>
+      t.waitFor(() => assert.deepEqual(changes, { tools, resources }));
+
+    const projectSource = dir.write(
+      "code-review.ts",
+      tool("review", "project"),
+    );
+    await wait(1, 1);
+    assert.deepEqual(await resourceUris(client), [guide, reviewSource]);
+    await assertText(client, reviewSource, projectSource);
+    await assertMissing(client, reviewDocs);
+    const file = join(dir.directory, "code-review.md");
+    writeFileSync(file, "Project guide");
+    await wait(1, 2);
+    assert.deepEqual(await resourceUris(client), [
+      guide,
+      reviewSource,
+      reviewDocs,
+    ]);
+    await assertText(client, reviewDocs, "Project guide");
+    writeFileSync(file, "Edited guide");
+    await t.waitFor(() => assertText(client, reviewDocs, "Edited guide"));
+    const edited = dir.write(
+      "code-review.ts",
+      tool("review", "project") + "\n",
+    );
+    await t.waitFor(() => assertText(client, reviewSource, edited));
+    assert.deepEqual(changes, { tools: 1, resources: 2 });
+    dir.write("code-review.ts", tool("review", "renamed description"));
+    await wait(2, 2);
+    rmSync(file);
+    await wait(2, 3);
+    assert.deepEqual(await resourceUris(client), [guide, reviewSource]);
+    await assertMissing(client, reviewDocs);
+    rmSync(join(dir.directory, "code-review.ts"));
+    await wait(3, 4);
+    assert.deepEqual(await resourceUris(client), [
+      guide,
+      reviewSource,
+      reviewDocs,
+    ]);
+    await assertText(client, reviewSource, user);
+    await assertText(client, reviewDocs, "User guide");
+    await subscription?.close();
+  });
+}
 
 test("a modern client can refresh without subscribing and stop listening after updates", async (t) => {
   using dir = project();
@@ -787,12 +1039,17 @@ test("a modern client can refresh without subscribing and stop listening after u
   const { client } = mcp;
   assert.equal(client.getServerCapabilities()?.tools?.listChanged, true);
   let changes = 0;
+  let resourceChanges = 0;
+  client.setNotificationHandler("notifications/resources/list_changed", () => {
+    resourceChanges++;
+  });
   client.setNotificationHandler("notifications/tools/list_changed", () => {
     changes++;
   });
   assert.deepEqual((await client.listTools()).tools, []);
 
   home.write("shared.ts", tool("same", "user"));
+  writeFileSync(join(home.directory, "shared.md"), "User workflow");
   await t.waitFor(async () =>
     assert.equal((await client.listTools()).tools[0]?.description, "user"),
   );
@@ -828,11 +1085,14 @@ test("a modern client can refresh without subscribing and stop listening after u
   );
   assert.deepEqual(await mcp.call("renamed"), { result: "new" });
   assert.equal(changes, 3);
+  assert.equal(resourceChanges, 0);
 });
 
 test("legacy clients receive list changes and retain the whole last valid catalog after errors", async (t) => {
   using dir = project();
-  dir.write("a.ts", tool("stable", "original"));
+  const source = dir.write("a.ts", tool("stable", "original"));
+  const docs = join(dir.directory, "a.md");
+  writeFileSync(docs, "Original");
   dir.write("b.ts", tool("other", "valid"));
   await using mcp = await connect(dir.cwd);
   const { client } = mcp;
@@ -842,18 +1102,26 @@ test("legacy clients receive list changes and retain the whole last valid catalo
     changes++;
   });
   const original = (await client.listTools()).tools;
+  const resources = await client.listResources();
   dir.write(
     "b.ts",
     tool("other", "invalid").replace("z.object({})", "z.string()"),
   );
   dir.write("a.ts", tool("stable", "changed"));
+  writeFileSync(docs, "Changed");
+  writeFileSync(join(dir.directory, "b.md"), "Unavailable");
   await t.waitFor(() => assert.match(mcp.diagnostics, /MCP workflow "other"/));
   assert.deepEqual((await client.listTools()).tools, original);
+  assert.deepEqual(await client.listResources(), resources);
+  await assertText(client, "maniple://workflows/stable/source", source);
+  await assertText(client, "maniple://workflows/stable/docs", "Original");
+  await assertMissing(client, "maniple://workflows/other/docs");
   assert.deepEqual(await mcp.call("stable"), { result: "original" });
   assert.equal(changes, 0);
   dir.write("b.ts", tool("other", "valid"));
   await t.waitFor(() => assert.equal(changes, 1));
   assert.deepEqual(await mcp.call("stable"), { result: "changed" });
+  await assertText(client, "maniple://workflows/stable/docs", "Changed");
   rmSync(dir.directory, { recursive: true });
   await t.waitFor(() => assert.equal(changes, 2));
   assert.deepEqual((await client.listTools()).tools, []);

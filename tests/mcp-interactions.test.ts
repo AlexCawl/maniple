@@ -59,6 +59,8 @@ async function connect(
   const catalog = {
     workflows: new Map([["work", work]]),
     tools: [],
+    resources: [],
+    contents: new Map(),
     subscribe: () => () => {},
     async [Symbol.asyncDispose]() {},
   };
