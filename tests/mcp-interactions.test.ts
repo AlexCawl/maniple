@@ -10,6 +10,7 @@ import {
   isInputRequiredResult,
   ProtocolErrorCode,
   type CallToolResult,
+  type ClientCapabilities,
   type ProgressNotificationParams,
 } from "@modelcontextprotocol/client";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -19,13 +20,19 @@ import { createServerFactory } from "../src/mcp/server.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
 
 const confirmation = { message: "Proceed?", requestedSchema: z.object({}) };
+const visit = {
+  message: "Visit the service?",
+  url: "https://example.invalid/start",
+};
+const both = { form: {}, url: {} };
+const prompts = { form: () => elicit(confirmation), url: () => elicit(visit) };
 const invalid = { code: ProtocolErrorCode.InvalidParams };
 
 async function connect(
   run: () => unknown,
   {
     legacy = false,
-    forms = true,
+    elicitation = { form: {} },
     timeoutMs,
     cwd = import.meta.dirname,
     harness = {
@@ -35,7 +42,7 @@ async function connect(
     },
   }: {
     legacy?: boolean;
-    forms?: boolean;
+    elicitation?: ClientCapabilities["elicitation"] | false;
     timeoutMs?: number;
     cwd?: string;
     harness?: Harness;
@@ -62,7 +69,7 @@ async function connect(
     { name: "test", version: "1" },
     {
       versionNegotiation: { mode: legacy ? "legacy" : { pin: "2026-07-28" } },
-      capabilities: forms ? { elicitation: { form: {} } } : {},
+      capabilities: elicitation ? { elicitation } : {},
     },
   );
   const updates: ProgressNotificationParams[] = [];
@@ -102,7 +109,7 @@ function answer(result: CallToolResult, value: unknown = { action: "accept" }) {
 for (const legacy of [false, true]) {
   const era = legacy ? "legacy" : "modern";
 
-  test(`${era} forms share one input parse and command across two rounds`, async () => {
+  test(`${era} URL and form rounds share one input parse and command`, async () => {
     using dir = mkdtempDisposableSync(join(tmpdir(), "maniple "));
     await using mcp = await connect(
       async () => {
@@ -111,6 +118,7 @@ for (const legacy of [false, true]) {
           'require("node:fs").appendFileSync("count", "x")',
         ]);
         return Promise.all([
+          elicit(visit),
           elicit({
             message: "Choose",
             requestedSchema: z.object({ target: z.enum(["dev", "prod"]) }),
@@ -118,11 +126,18 @@ for (const legacy of [false, true]) {
           elicit(confirmation),
         ]);
       },
-      { legacy, cwd: dir.path },
+      { legacy, cwd: dir.path, elicitation: both },
     );
     const questions: string[] = [];
     mcp.client.setRequestHandler("elicitation/create", ({ params }) => {
       questions.push(params.message);
+      if (params.mode === "url") {
+        assert.equal(params.url, visit.url);
+        assert.equal("elicitationId" in params, legacy);
+        if ("elicitationId" in params) assert.ok(params.elicitationId);
+        assert.ok(!("requestedSchema" in params));
+        return { action: "accept", content: { target: "prod" } };
+      }
       assert.equal(params.mode, "form");
       if (params.message === "Choose") {
         assert.deepEqual(params.requestedSchema.properties.target, {
@@ -136,6 +151,7 @@ for (const legacy of [false, true]) {
     const result = await mcp.client.callTool({ name: "work" });
     assert.deepEqual(result.structuredContent, {
       result: [
+        { action: "accept" },
         { action: "accept", content: { target: "dev" } },
         { action: "accept", content: {} },
       ],
@@ -144,8 +160,48 @@ for (const legacy of [false, true]) {
       { type: "text", text: JSON.stringify(result.structuredContent) },
     ]);
     assert.equal(mcp.parses, 1);
-    assert.deepEqual(questions, ["Choose", "Proceed?"]);
+    assert.deepEqual(questions, [visit.message, "Choose", "Proceed?"]);
     assert.equal(readFileSync(join(dir.path, "count"), "utf8"), "x");
+  });
+
+  test(`${era} only explicit URL support allows URL questions`, async () => {
+    const unsupported: (ClientCapabilities["elicitation"] | false)[] = [
+      false,
+      {},
+      { form: {} },
+    ];
+    for (const elicitation of unsupported) {
+      await using mcp = await connect(() => elicit(visit), {
+        legacy,
+        elicitation,
+      });
+      const result = await mcp.round();
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.structuredContent, {
+        error: "Client does not support URL elicitation",
+      });
+    }
+    await using forms = await connect(() => elicit(confirmation), {
+      legacy,
+      elicitation: {},
+    });
+    forms.client.setRequestHandler("elicitation/create", () => ({
+      action: "accept",
+    }));
+    assert.deepEqual(
+      (await forms.client.callTool({ name: "work" })).structuredContent,
+      {
+        action: "accept",
+        content: {},
+      },
+    );
+    await using urls = await connect(() => elicit(confirmation), {
+      legacy,
+      elicitation: { url: {} },
+    });
+    assert.deepEqual((await urls.round()).structuredContent, {
+      error: "Client does not support form elicitation",
+    });
   });
 
   test(`${era} uncaught validation errors stop queued forms`, async () => {
@@ -193,78 +249,92 @@ for (const legacy of [false, true]) {
     assert.equal(mcp.parses, 1);
   });
 
-  test(`${era} command approvals wait for the workflow's open form`, async () => {
-    const requested = Promise.withResolvers<void>();
-    await using mcp = await connect(
-      () => Promise.all([elicit(confirmation), agent("work")]),
-      {
-        legacy,
-        harness: {
-          async createSession() {
-            return {
-              startTurn(_, __, approval) {
-                assert.ok(approval);
-                const result = approval
-                  .confirm("Run command?", approval.signal)
-                  .then((ok) => (ok ? "approved" : "denied"));
-                requested.resolve();
-                return { result, async interrupt() {} };
-              },
-              async close() {},
-            };
+  for (const [mode, ask] of Object.entries(prompts)) {
+    test(`${era} command approvals stay separate from a ${mode} question`, async () => {
+      const approve = mode === "form";
+      const requested = Promise.withResolvers<void>();
+      await using mcp = await connect(
+        () => Promise.all([ask(), agent("work")]),
+        {
+          legacy,
+          elicitation: both,
+          harness: {
+            async createSession() {
+              return {
+                startTurn(_, __, approval) {
+                  assert.ok(approval);
+                  const result = approval
+                    .confirm("Run command?", approval.signal)
+                    .then((ok) => (ok ? "approved" : "denied"));
+                  requested.resolve();
+                  return { result, async interrupt() {} };
+                },
+                async close() {},
+              };
+            },
           },
         },
-      },
-    );
-    const questions: string[] = [];
-    mcp.client.setRequestHandler("elicitation/create", async ({ params }) => {
-      questions.push(params.message);
-      await requested.promise;
-      return { action: params.message === "Proceed?" ? "decline" : "accept" };
+      );
+      const questions: string[] = [];
+      mcp.client.setRequestHandler("elicitation/create", async ({ params }) => {
+        questions.push(params.message);
+        await requested.promise;
+        if (params.message === "Run command?") {
+          assert.equal(params.mode, "form");
+          return { action: approve ? "accept" : "decline" };
+        }
+        assert.equal(params.mode, mode);
+        return { action: approve ? "decline" : "accept" };
+      });
+      const result = await mcp.client.callTool({ name: "work" });
+      assert.deepEqual(result.structuredContent, {
+        result: approve
+          ? [{ action: "decline" }, "approved"]
+          : [{ action: "accept" }, "denied"],
+      });
+      assert.deepEqual(questions, [
+        mode === "url" ? visit.message : confirmation.message,
+        "Run command?",
+      ]);
     });
-    const result = await mcp.client.callTool({ name: "work" });
-    assert.deepEqual(result.structuredContent, {
-      result: [{ action: "decline" }, "approved"],
-    });
-    assert.deepEqual(questions, ["Proceed?", "Run command?"]);
-  });
 
-  test(`${era} keeps identical concurrent calls, answers and progress separate`, async () => {
-    const first = Promise.withResolvers<{ action: "cancel" }>();
-    const asked = Promise.withResolvers<void>();
-    let count = 0;
-    await using mcp = await connect(
-      async () => {
-        await progress({ progress: 1 });
-        const { action } = await elicit(confirmation);
-        await progress({ progress: 2, total: 2, message: action });
-        return action;
-      },
-      { legacy },
-    );
-    mcp.client.setRequestHandler("elicitation/create", () => {
-      if (++count === 1) {
-        asked.resolve();
-        return first.promise;
-      }
-      return { action: "decline" };
+    test(`${era} keeps identical ${mode} calls, answers and progress separate`, async () => {
+      const first = Promise.withResolvers<{ action: "cancel" }>();
+      const asked = Promise.withResolvers<void>();
+      let count = 0;
+      await using mcp = await connect(
+        async () => {
+          await progress({ progress: 1 });
+          const { action } = await ask();
+          await progress({ progress: 2, total: 2, message: action });
+          return action;
+        },
+        { legacy, elicitation: { [mode]: {} } },
+      );
+      mcp.client.setRequestHandler("elicitation/create", () => {
+        if (++count === 1) {
+          asked.resolve();
+          return first.promise;
+        }
+        return { action: "decline" };
+      });
+      const call = (progressToken: string | number) =>
+        mcp.client.callTool({ name: "work", _meta: { progressToken } });
+      const one = call(0);
+      await asked.promise;
+      assert.deepEqual((await call("two")).structuredContent, {
+        result: "decline",
+      });
+      first.resolve({ action: "cancel" });
+      assert.deepEqual((await one).structuredContent, { result: "cancel" });
+      assert.deepEqual(mcp.updates, [
+        { progressToken: 0, progress: 1 },
+        { progressToken: "two", progress: 1 },
+        { progressToken: "two", progress: 2, total: 2, message: "decline" },
+        { progressToken: 0, progress: 2, total: 2, message: "cancel" },
+      ]);
     });
-    const call = (progressToken: string | number) =>
-      mcp.client.callTool({ name: "work", _meta: { progressToken } });
-    const one = call(0);
-    await asked.promise;
-    assert.deepEqual((await call("two")).structuredContent, {
-      result: "decline",
-    });
-    first.resolve({ action: "cancel" });
-    assert.deepEqual((await one).structuredContent, { result: "cancel" });
-    assert.deepEqual(mcp.updates, [
-      { progressToken: 0, progress: 1 },
-      { progressToken: "two", progress: 1 },
-      { progressToken: "two", progress: 2, total: 2, message: "decline" },
-      { progressToken: 0, progress: 2, total: 2, message: "cancel" },
-    ]);
-  });
+  }
 
   test(`${era} skips missing tokens and rejects repeated progress or unsupported forms`, async () => {
     await using mcp = await connect(
@@ -273,7 +343,7 @@ for (const legacy of [false, true]) {
         await progress({ progress: 1 });
         return elicit(confirmation);
       },
-      { legacy, forms: false },
+      { legacy, elicitation: false },
     );
     const unsupported = await mcp.round();
     assert.equal(unsupported.isError, true);
@@ -358,6 +428,25 @@ for (const legacy of [false, true]) {
     assert.equal(resumed, false);
   });
 }
+
+test("a modern URL answer cannot be replayed as a form response", async () => {
+  await using mcp = await connect(
+    () => Promise.all([elicit(visit), elicit(confirmation)]),
+    { elicitation: both },
+  );
+  const url = answer(await mcp.round());
+  const form = answer(await mcp.round(url), { action: "decline" });
+  await assert.rejects(mcp.round(url), invalid);
+  await assert.rejects(
+    mcp.round({ ...url, requestState: form.requestState }),
+    invalid,
+  );
+  assert.deepEqual((await mcp.round(form)).structuredContent, {
+    result: [{ action: "accept" }, { action: "decline" }],
+  });
+  await assert.rejects(mcp.round(form), invalid);
+  assert.equal(mcp.parses, 1);
+});
 
 test("a modern answer must match one live question, tool, caller and arguments", async () => {
   await using mcp = await connect(() => elicit(confirmation));
@@ -451,55 +540,59 @@ test("form state without a deadline remains live after an arbitrary delay", asyn
   });
 });
 
-test("a resumed workflow has only the remainder of its original deadline", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const resumed = Promise.withResolvers<void>();
-  await using mcp = await connect(
-    async () => {
-      await elicit(confirmation);
-      resumed.resolve();
-      await new Promise(() => {});
-    },
-    { timeoutMs: 100 },
-  );
-  const retry = answer(await mcp.round());
-  t.mock.timers.tick(60);
-  const result = mcp.round(retry);
-  await resumed.promise;
-  t.mock.timers.tick(40);
-  assert.deepEqual((await result).structuredContent, {
-    error: 'Workflow "work" timed out after 100 ms',
-  });
-});
-
-test("an expired or disconnected form rejects the wait and cannot be replayed", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const disconnect of [false, true]) {
-    const stopped = Promise.withResolvers<PromiseSettledResult<unknown>[]>();
+for (const [mode, ask] of Object.entries(prompts)) {
+  test(`a workflow resumed after a ${mode} question retains its original deadline`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const resumed = Promise.withResolvers<void>();
     await using mcp = await connect(
-      () =>
-        Promise.allSettled([elicit(confirmation), elicit(confirmation)]).then(
-          stopped.resolve,
-        ),
-      { timeoutMs: 100 },
+      async () => {
+        await ask();
+        resumed.resolve();
+        await new Promise(() => {});
+      },
+      { timeoutMs: 100, elicitation: both },
     );
     const retry = answer(await mcp.round());
-    if (disconnect) await mcp.client.close();
-    else t.mock.timers.tick(100);
-    for (const result of await stopped.promise) {
-      assert.equal(result.status, "rejected");
-      assert.ok(result.reason instanceof Error);
-      assert.equal(
-        result.reason.name,
-        disconnect ? "AbortError" : "TimeoutError",
+    t.mock.timers.tick(60);
+    const result = mcp.round(retry);
+    await resumed.promise;
+    t.mock.timers.tick(40);
+    assert.deepEqual((await result).structuredContent, {
+      error: 'Workflow "work" timed out after 100 ms',
+    });
+  });
+
+  test(`an expired or disconnected ${mode} question closes the queue and cannot be replayed`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const disconnect of [false, true]) {
+      const stopped = Promise.withResolvers<PromiseSettledResult<unknown>[]>();
+      await using mcp = await connect(
+        () =>
+          Promise.allSettled([ask(), elicit(confirmation)]).then(
+            stopped.resolve,
+          ),
+        { timeoutMs: 100, elicitation: both },
       );
+      const retry = answer(await mcp.round());
+      if (disconnect) await mcp.client.close();
+      else t.mock.timers.tick(100);
+      for (const result of await stopped.promise) {
+        assert.equal(result.status, "rejected");
+        assert.ok(result.reason instanceof Error);
+        assert.equal(
+          result.reason.name,
+          disconnect ? "AbortError" : "TimeoutError",
+        );
+      }
+      if (!disconnect) await assert.rejects(mcp.round(retry), invalid);
+      await using other = await connect(() =>
+        assert.fail("Unexpected restart"),
+      );
+      await assert.rejects(other.round(retry), invalid);
+      assert.equal(other.parses, 0);
     }
-    if (!disconnect) await assert.rejects(mcp.round(retry), invalid);
-    await using other = await connect(() => assert.fail("Unexpected restart"));
-    await assert.rejects(other.round(retry), invalid);
-    assert.equal(other.parses, 0);
-  }
-});
+  });
+}
 
 test("a nested form timeout leaves its parent running without an orphaned question", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -541,42 +634,44 @@ test("a legacy shim failure stops its pending workflow without waiting for disco
   assert.equal(reason.name, "AbortError");
 });
 
-test("the legacy question stops when the workflow expires or the client cancels", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  for (const cancel of [false, true]) {
-    const asked = Promise.withResolvers<AbortSignal>();
-    const late = Promise.withResolvers<{ action: "accept" }>();
-    let continued = false;
-    await using mcp = await connect(
-      async () => {
-        await elicit(confirmation);
-        continued = true;
-      },
-      { legacy: true, timeoutMs: 100 },
-    );
-    mcp.client.setRequestHandler("elicitation/create", (_, { mcpReq }) => {
-      asked.resolve(mcpReq.signal);
-      return late.promise;
-    });
-    const stop = new AbortController();
-    const result = mcp.round({}, stop.signal);
-    const signal = await asked.promise;
-    if (cancel) {
-      stop.abort();
-      await assert.rejects(result);
-    } else {
-      t.mock.timers.tick(100);
-      assert.deepEqual((await result).structuredContent, {
-        error: 'Workflow "work" timed out after 100 ms',
+for (const [mode, ask] of Object.entries(prompts)) {
+  test(`the legacy ${mode} question stops when the workflow expires or the client cancels`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const cancel of [false, true]) {
+      const asked = Promise.withResolvers<AbortSignal>();
+      const late = Promise.withResolvers<{ action: "accept" }>();
+      let continued = false;
+      await using mcp = await connect(
+        async () => {
+          await ask();
+          continued = true;
+        },
+        { legacy: true, timeoutMs: 100, elicitation: both },
+      );
+      mcp.client.setRequestHandler("elicitation/create", (_, { mcpReq }) => {
+        asked.resolve(mcpReq.signal);
+        return late.promise;
       });
+      const stop = new AbortController();
+      const result = mcp.round({}, stop.signal);
+      const signal = await asked.promise;
+      if (cancel) {
+        stop.abort();
+        await assert.rejects(result);
+      } else {
+        t.mock.timers.tick(100);
+        assert.deepEqual((await result).structuredContent, {
+          error: 'Workflow "work" timed out after 100 ms',
+        });
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(signal.aborted, true);
+      late.resolve({ action: "accept" });
+      await mcp.client.listTools();
+      assert.equal(continued, false);
     }
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(signal.aborted, true);
-    late.resolve({ action: "accept" });
-    await mcp.client.listTools();
-    assert.equal(continued, false);
-  }
-});
+  });
+}
 
 test("legacy clients cannot inject answers into a live form or replay them", async () => {
   const ready = Promise.withResolvers<void>();

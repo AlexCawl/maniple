@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { requestForm } from "../runtime/form.ts";
+import { requestInput } from "../runtime/elicitation.ts";
 import { checkActive, currentInteractions } from "../runtime/scope.ts";
 import { waitForResult } from "../runtime/timeout.ts";
 
@@ -14,10 +14,19 @@ export type ProgressUpdate = z.output<typeof updateSchema>;
 export interface FormRequest<Schema extends z.ZodObject = z.ZodObject> {
   message: string;
   requestedSchema: Schema;
+  url?: never;
 }
 
+export interface UrlRequest {
+  message: string;
+  url: string;
+  requestedSchema?: never;
+}
+
+export type ElicitationRequest = FormRequest | UrlRequest;
 type Refusal = { action: "decline" } | { action: "cancel" };
 export type FormAnswer = { action: "accept"; content?: unknown } | Refusal;
+export type UrlResult = { action: "accept" } | Refusal;
 export type FormResult<Schema extends z.ZodObject> =
   { action: "accept"; content: z.output<Schema> } | Refusal;
 
@@ -36,9 +45,11 @@ export async function progress(update: ProgressUpdate): Promise<void> {
   signal.throwIfAborted();
 }
 
-export async function elicit<Schema extends z.ZodObject>(
+export function elicit(request: UrlRequest): Promise<UrlResult>;
+export function elicit<Schema extends z.ZodObject>(
   request: FormRequest<Schema>,
-): Promise<FormResult<Schema>> {
+): Promise<FormResult<Schema>>;
+export async function elicit(request: ElicitationRequest) {
   checkActive();
-  return requestForm(request, currentInteractions());
+  return requestInput(request, currentInteractions());
 }

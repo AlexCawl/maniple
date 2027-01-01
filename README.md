@@ -252,14 +252,51 @@ await issueTitle({ number: 42, title: "Fix login" }); // "[BUG-42] Fix login"
 
 Each call returns a promise. Zod applies defaults and transforms before
 `run` starts. Invalid input rejects the call with a `ZodError`, including
-when a nested workflow has stricter validation. The callable exposes its
-name, description, and input schema through the read-only `meta` property.
+when a nested workflow has stricter validation. The read-only `meta`
+property exposes the name, description, schemas and supplied tool details.
 
 Await the work you start. When the top-level handler finishes, Maniple stops
 accepting new SDK calls from that run. An uncaught failure interrupts sibling
 commands and agent turns. Subject to deadlines, the runtime waits for pending
 operations and closes its sessions before returning. A caught error allows
 the handler to recover and continue.
+
+### Declare a result and tool hints
+
+By default, TypeScript infers the result from `run`. With a Zod `output`,
+the resolved handler result must match `z.input<typeof output>`. Each call,
+including a nested one, parses the result once and returns a promise of
+`z.output<typeof output>`. Invalid output rejects the call. Validation
+shares the workflow's deadline and cancellation.
+
+```ts
+import { workflow, z } from "maniple";
+
+const output = z.string().transform(Number).pipe(z.int().positive());
+const issueNumber = workflow({
+  name: "issue_number",
+  title: "Extract issue number",
+  description: "Read the number from an issue key",
+  annotations: { readOnlyHint: true, openWorldHint: false },
+  input: z.object({ key: z.string().regex(/^[A-Z]+-\d+$/) }),
+  output,
+  run: ({ key }) => key.split("-")[1],
+});
+
+const number: number = await issueNumber({ key: "BUG-42" }); // 42
+```
+
+An optional nonblank `title` gives clients a display label. Calls still use
+`name`. Supply only the boolean `annotations` that describe the whole workflow.
+
+- `readOnlyHint` means the tool makes no changes.
+- `destructiveHint` means changes may delete or overwrite existing data.
+- `idempotentHint` means repeating the same call has no additional effects.
+- `openWorldHint` means the tool may interact with an open environment such
+  as the public web.
+
+Maniple publishes explicit `false` values and leaves omitted hints unset.
+These hints are advisory. Permissions, approvals and retries stay unchanged.
 
 ### Report progress and ask for input
 
@@ -290,6 +327,25 @@ answer has `action: "accept"` and typed, validated `content`, which is `{}`
 for a confirmation. `"decline"` and `"cancel"` have no content. Either action
 lets the workflow continue. Missing form support, unrepresentable schemas
 and invalid accepted content reject the call.
+
+Use `elicit({ message, url })` for a step on another service. The client
+handles navigation. The only result is `action`. Acceptance means the user
+agreed to visit the URL. Verify completion with the service before relying
+on it. In this example, `checkConnection()` is your own service check.
+
+```ts
+const { action } = await elicit({
+  message: "Open the service to connect your account?",
+  url: "https://example.com/connect",
+});
+if (action !== "accept") return { skipped: action };
+return await checkConnection();
+```
+
+Use an absolute HTTPS URL. HTTP is allowed only for loopback development.
+Keep credentials, personal data and pre-authenticated links out of URLs and
+messages. The call rejects if the client lacks URL support or if you supply
+both `url` and `requestedSchema`.
 
 Questions in one run are shown one at a time. Each answer continues the
 same execution. Waiting counts towards the original workflow deadline.
@@ -413,6 +469,12 @@ Await the original `tools/call` request. It returns the workflow's JSON
 object in `structuredContent` and matching JSON text in `content`. Arrays,
 scalars and null use a `result` field. A missing return becomes
 `{"result":null}`. Independent requests can finish in any order.
+
+With `output`, `tools/list` includes an `outputSchema` for this parsed
+payload. `issue_number` publishes an object with a required integer
+`result`. For transforms, finish with a representable schema such as
+`.pipe(z.number())`. Wrap mixed object and non-object variants in an
+explicit Zod object so every result has the same outer shape.
 
 Validation, execution, timeout, cleanup and invalid JSON results produce
 `isError: true` with an `error` message. If automatic session disposal also

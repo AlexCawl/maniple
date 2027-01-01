@@ -126,3 +126,58 @@ The server SHALL advertise `tools.listChanged`, refresh its catalog in place and
 #### Scenario: Invalid edit
 - **WHEN** a reload fails validation in a trusted project
 - **THEN** the server reports the error, keeps the entire last valid catalog and resumes updates after the error is fixed
+
+### Requirement: Published workflow output schema
+For a workflow with `output`, `tools/list` SHALL advertise an `outputSchema` describing the successful `structuredContent` after parsing and JSON conversion. Workflows without `output` SHALL omit `outputSchema`.
+
+#### Scenario: Object result
+- **WHEN** a workflow declares an object result with a defaulted field
+- **THEN** the published schema describes the parsed object and the successful response includes that field at the top level
+
+#### Scenario: Non-object result
+- **WHEN** a workflow declares an array, scalar or null result
+- **THEN** the schema describes an object with a required `result` field of that type and both returned representations match it
+
+#### Scenario: Failed validation
+- **WHEN** a workflow returns a value that violates its declared schema
+- **THEN** the caller receives a tool error without a successful payload
+
+#### Scenario: Unrepresentable schema
+- **WHEN** discovery cannot represent the public output shape as JSON Schema
+- **THEN** startup identifies the invalid workflow and fails, or a live refresh reports the error and retains the last valid catalog
+
+### Requirement: Workflow tool annotations
+A workflow SHALL accept an optional nonblank `title` and optional `annotations` with boolean `readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`. Read-only workflow metadata and `tools/list` SHALL preserve the supplied fields, including explicit false values. Maniple SHALL keep tool identity, execution and approvals independent of these hints.
+
+#### Scenario: Partial metadata
+- **WHEN** a workflow declares a title and only `openWorldHint` set to false
+- **THEN** the tool lists that title and that single hint and remains callable by its original name
+- **AND** a workflow without either field lists neither
+
+#### Scenario: Metadata edit
+- **WHEN** a visible workflow changes only its title or a hint
+- **THEN** a fresh list reflects the change and eligible clients receive a tool list change notification
+
+#### Scenario: Invalid edit
+- **WHEN** an edit supplies a blank title, an unknown hint or a non-boolean hint
+- **THEN** discovery reports the invalid field and keeps the last valid catalog on refresh
+
+#### Scenario: Command approval
+- **WHEN** an agent in a workflow marked read-only requests command approval
+- **THEN** the normal one-time confirmation rules still apply
+
+### Requirement: URL questions across requests
+Maniple SHALL send URL questions only to clients declaring URL elicitation support. Each answer SHALL resume only its originating execution, under the original workflow deadline. Maniple SHALL leave opening the URL to the client.
+
+#### Scenario: Unsupported mode
+- **WHEN** a client with only form support receives a call that needs URL elicitation
+- **THEN** the URL request rejects without presenting a fallback form or opening the URL
+
+#### Scenario: Mixed rounds
+- **WHEN** a workflow runs a command, asks a URL question and then requests a form
+- **THEN** the client receives the URL and message followed by the form on the same logical call
+- **AND** the command runs once and neither answer can satisfy the other question
+
+#### Scenario: Interrupted or stale request
+- **WHEN** the run times out, is cancelled or disconnects while awaiting a URL decision
+- **THEN** the pending question closes and a later reply cannot resume the workflow

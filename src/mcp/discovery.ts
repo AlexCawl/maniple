@@ -5,7 +5,7 @@ import { extname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Tool } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import type { Workflow, WorkflowMetadata } from "../sdk/workflow.ts";
+import { toolDetails, type Workflow } from "../sdk/workflow.ts";
 
 type DiscoveredWorkflow = Workflow<z.ZodType, unknown>;
 export interface WorkflowList {
@@ -13,10 +13,11 @@ export interface WorkflowList {
   tools: Tool[];
 }
 
-const metadata = z.object({
+const metadata = toolDetails.extend({
   name: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/),
   description: z.string().trim().min(1),
   input: z.instanceof(z.ZodType),
+  output: z.instanceof(z.ZodType).optional(),
 });
 const objectSchema = z.looseObject({ type: z.literal("object") });
 
@@ -63,19 +64,88 @@ function assertWorkflow(
   }
   const parsed = metadata.safeParse(value.meta);
   if (!parsed.success) {
-    throw new Error(`Invalid workflow metadata in ${file}`, {
-      cause: parsed.error,
-    });
+    throw new Error(
+      `Invalid workflow metadata in ${file}: ${parsed.error.message}`,
+      {
+        cause: parsed.error,
+      },
+    );
   }
 }
 
-function toTool({ name, description, input }: WorkflowMetadata): Tool {
+function resultSchema(output: z.ZodType) {
+  const wrapped = z.toJSONSchema(z.object({ result: output }), {
+    io: "output",
+  });
+  const shapes = new Set<"object" | "result">();
+  function inspect(schema?: z.core.JSONSchema.JSONSchema | boolean) {
+    if (schema && typeof schema === "object") {
+      if (schema.type) {
+        for (const type of [schema.type].flat()) {
+          shapes.add(type === "object" ? "object" : "result");
+        }
+        return;
+      }
+      if (schema.enum || "const" in schema) {
+        shapes.add("result");
+        return;
+      }
+      if (schema.$ref?.startsWith("#/$defs/")) {
+        return inspect(wrapped.$defs?.[schema.$ref.slice("#/$defs/".length)]);
+      }
+      const variants = schema.anyOf ?? schema.oneOf ?? schema.allOf;
+      if (variants) return variants.forEach(inspect);
+    }
+    throw new Error("Cannot determine the output shape");
+  }
+  inspect(wrapped.properties?.result);
+  // An absent return becomes { result: null } on the wire.
+  if (!wrapped.required) shapes.add("result");
+  if (shapes.size !== 1) throw new Error("Mixed object and non-object output");
+  if (shapes.has("object")) {
+    return objectSchema.parse({
+      ...z.toJSONSchema(output, { io: "output" }),
+      type: "object",
+    });
+  }
+  if (!wrapped.required) {
+    return objectSchema.parse(
+      z.toJSONSchema(z.object({ result: output.nullable() }).required()),
+    );
+  }
+  return objectSchema.parse(wrapped);
+}
+
+function toTool({
+  name,
+  description,
+  input,
+  output,
+  title,
+  annotations,
+}: DiscoveredWorkflow["meta"]): Tool {
+  let inputSchema;
   try {
     const schema = z.toJSONSchema(input, { io: "input" });
-    return { name, description, inputSchema: objectSchema.parse(schema) };
+    inputSchema = objectSchema.parse(schema);
   } catch (cause) {
     throw new Error(
       `MCP workflow "${name}" needs an object input representable in JSON Schema`,
+      { cause },
+    );
+  }
+  try {
+    return {
+      name,
+      description,
+      inputSchema,
+      ...(title !== undefined && { title }),
+      ...(annotations !== undefined && { annotations }),
+      ...(output !== undefined && { outputSchema: resultSchema(output) }),
+    };
+  } catch (cause) {
+    throw new Error(
+      `MCP workflow "${name}" needs an output representable in JSON Schema with a consistent result shape`,
       { cause },
     );
   }

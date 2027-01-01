@@ -14,6 +14,7 @@ const definition = {
   input: z.object({}),
 };
 const confirmation = { message: "Proceed?", requestedSchema: z.object({}) };
+const visit = { message: "Visit the service?", url: "https://example.invalid" };
 
 test("nested interactions stay with their caller and infer parsed content", async (t) => {
   const transform = t.mock.fn(async (value: string) => Number(value));
@@ -94,6 +95,91 @@ test("a confirmation needs no content and a refusal supplies none", async () => 
       action === "accept" ? { action, content: {} } : { action },
     );
   }
+});
+
+test("URL questions only return the decision, including for loopback HTTP", async () => {
+  for (const action of ["accept", "decline", "cancel"] as const) {
+    await runtime.run(
+      async () => {
+        for (const url of [
+          visit.url,
+          "http://localhost:3000/start",
+          "http://127.0.0.2/",
+          "http://[::1]:8080/",
+        ]) {
+          const answer = await elicit({ ...visit, url });
+          assert.deepEqual(answer, { action });
+          if (answer.action === "accept") {
+            // @ts-expect-error Accepting a URL provides no content.
+            assert.equal(answer.content, undefined);
+          }
+        }
+      },
+      {},
+      undefined,
+      { elicit: async () => ({ action, content: { ignored: "value" } }) },
+    );
+  }
+});
+
+test("mixed and unsafe requests fail before prompting without echoing the URL", async (t) => {
+  const prompt = t.mock.fn(async () => ({ action: "cancel" as const }));
+  await runtime.run(
+    async () => {
+      const mixed = { ...confirmation, url: visit.url };
+      // @ts-expect-error A URL and a form are mutually exclusive.
+      await assert.rejects(elicit(mixed), /either url or requestedSchema/);
+      for (const url of [
+        "/relative",
+        "https:example.invalid",
+        "https://[bad",
+        "https://example.invalid/bad\u0000",
+        "https://example.invalid\\path",
+        "https://@example.invalid",
+        "https://user:secret@example.invalid",
+        "https://user@example.invalid",
+        "javascript:alert(1)",
+        "http://example.invalid",
+        "http://127.0.0.1.example.invalid",
+        "http://[::]",
+      ]) {
+        await assert.rejects(elicit({ ...visit, url }), (error) => {
+          assert.ok(error instanceof TypeError);
+          assert.match(error.message, /URL/);
+          assert.doesNotMatch(error.message, /secret/);
+          return !error.message.includes(url);
+        });
+      }
+    },
+    {},
+    undefined,
+    { elicit: prompt },
+  );
+  assert.equal(prompt.mock.callCount(), 0);
+});
+
+test("concurrent URL and form questions share one queue", async () => {
+  const first = Promise.withResolvers<FormAnswer>();
+  const questions: string[] = [];
+  const run = runtime.run(
+    () => Promise.all([elicit(visit), elicit(confirmation)]),
+    {},
+    undefined,
+    {
+      async elicit({ message }) {
+        questions.push(message);
+        return message === visit.message ? first.promise : { action: "accept" };
+      },
+    },
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(questions, [visit.message]);
+  first.resolve({ action: "accept" });
+  assert.deepEqual(await run, [
+    { action: "accept" },
+    { action: "accept", content: {} },
+  ]);
+  assert.deepEqual(questions, [visit.message, confirmation.message]);
 });
 
 test("unavailable forms, invalid schemas and invalid answers reject", async () => {

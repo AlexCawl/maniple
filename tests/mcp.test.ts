@@ -165,9 +165,82 @@ test("one stdio server lists both workflows with their original input schemas", 
     number: { type: "integer" },
   });
   assert.equal(fix.additionalProperties, false);
+  for (const tool of tools) {
+    assert.equal("outputSchema" in tool, false);
+    assert.equal("title" in tool, false);
+    assert.equal("annotations" in tool, false);
+  }
 
   assert.deepEqual((await client.listTools()).tools, tools);
   assert.equal(mcp.diagnostics.split("Loading review").length - 1, 1);
+});
+
+test("published schemas match parsed objects and wrapped JSON results", async () => {
+  using dir = project();
+  dir.write(
+    "issue.ts",
+    `export default workflow({
+      name: "issue", description: "Check an issue", input: z.object({ issue: z.string() }),
+      output: z.object({ issue: z.string().min(1), done: z.boolean().default(false) }),
+      run: ({ issue }) => ({ issue, ignored: true }),
+    });`,
+  );
+  const wrapped = [
+    [
+      "array",
+      'z.array(z.string().meta({ id: "Key" }))',
+      '["A"]',
+      { type: "array", items: { $ref: "#/$defs/Key" } },
+      ["A"],
+    ],
+    [
+      "number",
+      "z.string().transform(Number).pipe(z.number())",
+      '"42"',
+      { type: "number" },
+      42,
+    ],
+    ["empty", "z.null()", "null", { type: "null" }, null],
+    [
+      "missing",
+      "z.string().optional()",
+      "undefined",
+      { type: ["string", "null"] },
+      null,
+    ],
+  ] as const;
+  for (const [name, output, value] of wrapped) {
+    dir.write(
+      `${name}.ts`,
+      `export default workflow({
+        name: "${name}", description: "Return a value", input: z.object({}),
+        output: ${output}, run: () => ${value},
+      });`,
+    );
+  }
+  await using mcp = await connect(dir.cwd);
+  const { tools } = await mcp.client.listTools();
+  const schema = (name: string) =>
+    tools.find((tool) => tool.name === name)?.outputSchema;
+  assert.partialDeepStrictEqual(schema("issue"), {
+    type: "object",
+    required: ["issue", "done"],
+    properties: { done: { type: "boolean", default: false } },
+  });
+  assert.deepEqual(await mcp.call("issue", { issue: "A" }), {
+    issue: "A",
+    done: false,
+  });
+  assert.match(await mcp.failure("issue", { issue: "" }), /issue/);
+  assert.deepEqual(schema("array")?.$defs, { Key: { type: "string" } });
+  for (const [name, , , field, result] of wrapped) {
+    assert.partialDeepStrictEqual(schema(name), {
+      type: "object",
+      required: ["result"],
+      properties: { result: field },
+    });
+    assert.deepEqual(await mcp.call(name), { result });
+  }
 });
 
 test("MCP delivers each workflow result on its original request", async () => {
@@ -382,7 +455,7 @@ test(
 );
 
 test(
-  "manual and plugin servers preserve Codex permissions and forward command approvals",
+  "manual and plugin servers preserve Codex approvals for a read-only hint",
   { skip: process.platform === "win32" },
   async () => {
     using dir = project();
@@ -392,6 +465,7 @@ test(
       import { agent, session } from "${sdk}";
       export default workflow({
         name: "review", description: "Review", input: z.object({}),
+        title: "Review changes", annotations: { readOnlyHint: true },
         async run() {
           await using worker = await session();
           return agent(await worker.run("ok"));
@@ -422,6 +496,11 @@ test(
         },
       });
       const questions: string[] = [];
+      assert.partialDeepStrictEqual((await mcp.client.listTools()).tools[0], {
+        name: "review",
+        title: "Review changes",
+        annotations: { readOnlyHint: true },
+      });
       mcp.client.setRequestHandler("elicitation/create", ({ params }) => {
         assert.equal(params.mode, "form");
         assert.deepEqual(params.requestedSchema.properties, {});
@@ -514,6 +593,27 @@ test("invalid exports and metadata identify the offending file", async () => {
   }
 });
 
+test("discovery validates imported metadata even for hand-built callables", async () => {
+  using dir = project();
+  for (const field of [
+    'title: " "',
+    "annotations: { unknown: true }",
+    "annotations: { openWorldHint: 1 }",
+    "output: {}",
+  ]) {
+    dir.write(
+      "invalid.ts",
+      `export default Object.assign(async () => 1, {
+        meta: { name: "invalid", description: "Test", input: z.object({}), ${field} },
+      });`,
+    );
+    await assert.rejects(
+      dir.discover(),
+      new RegExp(`invalid\\.ts[\\s\\S]*${field.split(":")[0]}`),
+    );
+  }
+});
+
 test("a missing dependency fails discovery instead of returning an empty registry", async () => {
   using dir = project();
   dir.write("broken.ts", 'import "./missing.ts";');
@@ -559,6 +659,27 @@ test("the server rejects unsupported input schemas at startup", () => {
     );
     assertStartupFails(dir.cwd, /MCP workflow "invalid".*object input/);
   }
+});
+
+test("unsupported and ambiguous output schemas identify the workflow", async () => {
+  using dir = project();
+  const message = /MCP workflow "report".*output/;
+  for (const output of [
+    "z.unknown()",
+    "z.object({}).nullable()",
+    "z.object({}).optional()",
+    "z.string().transform(Number)",
+  ]) {
+    dir.write(
+      "invalid.ts",
+      `export default workflow({
+        name: "report", description: "Report an issue", input: z.object({}),
+        output: ${output}, run() {},
+      });`,
+    );
+    await assert.rejects(dir.discover(), message);
+  }
+  assertStartupFails(dir.cwd, message);
 });
 
 function tool(name: string, value: string) {
@@ -741,26 +862,79 @@ test("legacy clients receive list changes and retain the whole last valid catalo
   assert.deepEqual(await mcp.call("new"), { result: "replacement" });
 });
 
-test("local helper edits keep the schema and pending calls retain the original workflow after removal", async (t) => {
+test("title and hint edits refresh the visible override and reject invalid metadata", async (t) => {
+  using dir = project();
+  using home = project();
+  const source = (fields: string) => `export default workflow({
+    name: "check", description: "Check changes", input: z.object({}),
+    ${fields}, run: () => true,
+  });`;
+  home.write(
+    "user.ts",
+    source('title: "User", annotations: { readOnlyHint: true }'),
+  );
+  const edit = (fields: string) => dir.write("project.ts", source(fields));
+  edit('title: "Project", annotations: { openWorldHint: false }');
+  await using mcp = await connect(dir.cwd, {
+    env: { HOME: home.cwd, USERPROFILE: home.cwd },
+  });
+  const { client } = mcp;
+  const listed = async () => (await client.listTools()).tools[0];
+  let changes = 0;
+  client.setNotificationHandler("notifications/tools/list_changed", () => {
+    changes++;
+  });
+  assert.equal((await listed()).title, "Project");
+  assert.deepEqual((await listed()).annotations, { openWorldHint: false });
+  assert.deepEqual(await mcp.call("check"), { result: true });
+
+  edit('title: "Review", annotations: { openWorldHint: false }');
+  await t.waitFor(() => assert.equal(changes, 1));
+  assert.equal((await listed()).title, "Review");
+  edit('title: "Review", annotations: { openWorldHint: true }');
+  await t.waitFor(() => assert.equal(changes, 2));
+  const valid = await listed();
+  assert.deepEqual(valid.annotations, { openWorldHint: true });
+  for (const [invalid, message] of [
+    ['title: " "', /title/],
+    ["annotations: { unknownHint: true }", /unknownHint/],
+    ["annotations: { openWorldHint: 1 }", /openWorldHint/],
+  ] as const) {
+    const offset = mcp.diagnostics.length;
+    edit(invalid);
+    await t.waitFor(() => assert.match(mcp.diagnostics.slice(offset), message));
+    assert.deepEqual(await listed(), valid);
+    assert.equal(changes, 2);
+  }
+  rmSync(join(dir.directory, "project.ts"));
+  await t.waitFor(() => assert.equal(changes, 3));
+  assert.equal((await listed()).title, "User");
+  assert.deepEqual((await listed()).annotations, { readOnlyHint: true });
+});
+
+test("pending calls keep their original helper and output validator through reload and removal", async (t) => {
   using dir = project();
   mkdirSync(join(dir.directory, "helpers"), { recursive: true });
   const helper = join(dir.directory, "helpers", "value.ts");
   writeFileSync(helper, 'export const value: string = "original";');
-  dir.write(
-    "run.ts",
-    `
+  const publish = (output: string) =>
+    dir.write(
+      "run.ts",
+      `
     import { elicit } from "maniple";
     import { value } from "./helpers/value.ts";
     export default workflow({
       name: "run", description: "Test a helper",
       input: z.object({ ask: z.boolean() }),
+      output: ${output},
       async run({ ask }) {
         if (ask) await elicit({ message: "Proceed?", requestedSchema: z.object({}) });
         return value;
       },
     });
   `,
-  );
+    );
+  publish("z.string()");
   await using mcp = await connect(dir.cwd, {
     client: { ...modern, capabilities: { elicitation: { form: {} } } },
   });
@@ -770,6 +944,10 @@ test("local helper edits keep the schema and pending calls retain the original w
     changes++;
   });
   const subscription = await client.listen({ toolsListChanged: true });
+  const listed = async () => (await client.listTools()).tools[0].outputSchema;
+  assert.deepEqual((await listed())?.properties, {
+    result: { type: "string" },
+  });
   const response = Promise.withResolvers<void>();
   let asked = false;
   client.setRequestHandler("elicitation/create", async () => {
@@ -784,8 +962,23 @@ test("local helper edits keep the schema and pending calls retain the original w
     assert.deepEqual(await mcp.call("run", { ask: false }), { result: "new" }),
   );
   assert.equal(changes, 0);
-  rmSync(join(dir.directory, "run.ts"));
+  publish("z.string().transform(value => value.length).pipe(z.number())");
   await t.waitFor(() => assert.equal(changes, 1));
+  assert.deepEqual((await listed())?.properties, {
+    result: { type: "number" },
+  });
+  assert.deepEqual(await mcp.call("run", { ask: false }), { result: 3 });
+  publish("z.date()");
+  await t.waitFor(() =>
+    assert.match(mcp.diagnostics, /MCP workflow "run".*output/),
+  );
+  assert.equal(changes, 1);
+  assert.deepEqual((await listed())?.properties, {
+    result: { type: "number" },
+  });
+  assert.deepEqual(await mcp.call("run", { ask: false }), { result: 3 });
+  rmSync(join(dir.directory, "run.ts"));
+  await t.waitFor(() => assert.equal(changes, 2));
   await assert.rejects(
     client.callTool({ name: "run", arguments: { ask: false } }),
     { code: ProtocolErrorCode.InvalidParams },

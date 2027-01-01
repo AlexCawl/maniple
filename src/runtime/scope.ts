@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type {
+  ElicitationRequest,
   FormAnswer,
-  FormRequest,
   ProgressUpdate,
 } from "../sdk/interactions.ts";
 import type { ManagedSession } from "./session.ts";
@@ -14,13 +14,16 @@ export interface Project {
 
 export interface Interactions {
   progress?(update: ProgressUpdate, signal: AbortSignal): Promise<void>;
-  elicit?(request: FormRequest, signal: AbortSignal): Promise<FormAnswer>;
+  elicit?(
+    request: ElicitationRequest,
+    signal: AbortSignal,
+  ): Promise<FormAnswer>;
 }
 
 export interface InteractionContext {
   readonly receiver: Interactions;
   readonly signal: AbortSignal;
-  readonly forms: { next: Promise<void> };
+  readonly questions: { next: Promise<void> };
 }
 
 interface RunScope extends Project {
@@ -78,7 +81,7 @@ async function invoke<T>(
   const interactions = {
     receiver,
     signal: AbortSignal.any(signals),
-    forms: context.interactions?.forms ?? { next: Promise.resolve() },
+    questions: context.interactions?.questions ?? { next: Promise.resolve() },
   };
   try {
     return await contexts.run({ ...context, interactions }, work);

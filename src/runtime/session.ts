@@ -5,7 +5,7 @@ import type {
   HarnessSession,
   HarnessTurn,
 } from "../harnesses/harness.ts";
-import { requestForm } from "./form.ts";
+import { requestInput } from "./elicitation.ts";
 import {
   checkActive,
   currentInteractions,
@@ -45,7 +45,7 @@ function commandApproval(turn: AbortSignal): CommandApproval | undefined {
   return {
     signal: AbortSignal.any([turn, interactions.signal]),
     async confirm(message, signal) {
-      const answer = await requestForm(
+      const answer = await requestInput(
         {
           message,
           requestedSchema: z.object({}),

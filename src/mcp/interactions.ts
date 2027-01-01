@@ -23,7 +23,7 @@ import {
   type ServerContext,
 } from "@modelcontextprotocol/server";
 import type { Interactions } from "../runtime/scope.ts";
-import type { FormAnswer, FormRequest } from "../sdk/interactions.ts";
+import type { ElicitationRequest, FormAnswer } from "../sdk/interactions.ts";
 
 type Request = ServerContext["mcpReq"];
 type Round = CallToolResult | InputRequiredResult;
@@ -31,6 +31,7 @@ type Question = {
   name: string;
   args: unknown;
   client: unknown;
+  mode: "form" | "url";
   resume(request: Request, answer: FormAnswer): Promise<Round>;
 };
 
@@ -46,7 +47,7 @@ function envelope(request: Request):
 function invalidContinuation(): never {
   throw new ProtocolError(
     ProtocolErrorCode.InvalidParams,
-    "Invalid form continuation",
+    "Invalid elicitation continuation",
   );
 }
 
@@ -103,7 +104,7 @@ export function createInteractions(
     const { action } = answer;
     return question.resume(
       request,
-      action === "accept"
+      question.mode === "form" && action === "accept"
         ? { action, content: (answers[id] as { content?: unknown }).content }
         : { action },
     );
@@ -128,21 +129,28 @@ export function createInteractions(
     const result = response.promise;
     let previous: number | undefined;
 
-    async function ask(form: FormRequest, signal: AbortSignal) {
+    async function ask(prompt: ElicitationRequest, signal: AbortSignal) {
       signal.throwIfAborted();
       if (!active || !response)
-        throw new Error("No active request for form elicitation");
+        throw new Error("No active request for elicitation");
       const capabilities =
         era === "modern"
           ? envelope(active)?.[CLIENT_CAPABILITIES_META_KEY]
           : server.getClientCapabilities();
       const modes = capabilities?.elicitation;
-      if (!modes || (!modes.form && modes.url))
+      const isUrl = prompt.url !== undefined;
+      if (isUrl && !modes?.url)
+        throw new Error("Client does not support URL elicitation");
+      if (!isUrl && (!modes || (!modes.form && modes.url)))
         throw new Error("Client does not support form elicitation");
 
       const id = randomUUID();
       const question = inputRequired({
-        inputRequests: { [id]: inputRequired.elicit(form) },
+        inputRequests: {
+          [id]: isUrl
+            ? inputRequired.elicitUrl(prompt)
+            : inputRequired.elicit(prompt),
+        },
         requestState: sign(id),
       });
       const progressToken = active._meta?.progressToken;
@@ -151,6 +159,7 @@ export function createInteractions(
         name,
         args,
         client: envelope(active)?.[CLIENT_INFO_META_KEY],
+        mode: isUrl ? "url" : "form",
         resume(request, value) {
           if (era === "modern") {
             active = request;

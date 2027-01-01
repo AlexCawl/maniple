@@ -31,9 +31,20 @@ settings and may edit files even when the calling chat is read-only.
   Import SDK functions and `z` from `"maniple"`. Use ESM, erasable TypeScript
   and explicit `.ts` extensions for local imports.
 - Pick a unique name matching `^[A-Za-z0-9._-]{1,128}$`.
-  Describe when to call the tool.
-- Use a Zod object representable as JSON Schema. Defaults and transforms
-  apply before `run`. Return JSON data. Throw an error for a failed run.
+  Describe when to call the tool. A nonblank `title` may label it for display.
+- Use optional boolean `annotations` to describe the entire workflow.
+  `readOnlyHint` means no changes, `destructiveHint` warns of data loss,
+  `idempotentHint` means repeating a call has no additional effects, and
+  `openWorldHint` indicates access to an open environment such as the web.
+  Omit unknown hints. Explicit `false` is preserved. These hints are advisory
+  and leave permissions, approvals and retries unchanged.
+- Use a Zod object representable as JSON Schema for `input`. Defaults and
+  transforms apply before `run`. Return JSON data. Throw an error for a failed run.
+- Add Zod `output` to validate the handler result and publish `outputSchema`.
+  Callers receive the parsed value. MCP passes objects through and wraps
+  arrays, scalars and null in a required `result` field. Give mixed object
+  and non-object variants an explicit object envelope. End transforms with
+  a representable output schema such as `.pipe(z.number())`.
 - Keep side effects inside `run`.
   Put shared helpers in a subdirectory. Reserve stdout for MCP.
 
@@ -56,6 +67,11 @@ bounded retries and parallelism in TypeScript.
   supplies `content`. Handle `"decline"` and `"cancel"` explicitly. Waiting
   counts toward the workflow deadline. Clients without form support cause
   `elicit()` to reject.
+- For a browser step, use `const { action } = await elicit({ message, url })`.
+  Handle `action !== "accept"` before continuing. Acceptance only permits
+  navigation. Verify completion with the service within the workflow deadline.
+  Use HTTPS or loopback HTTP. Omit credentials, personal data and
+  pre-authenticated links. Clients without URL support reject the call.
 - `await exec("npm", ["test"], { timeoutMs: 60_000 })` returns
   `{ exitCode, stdout, stderr }`. Pass arguments separately. Check
   `exitCode === 0` explicitly. A signal gives `null`.
