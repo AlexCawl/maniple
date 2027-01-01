@@ -70,7 +70,8 @@ bounded retries and parallelism in TypeScript.
   handler. Await each `worker.run(prompt)` before starting the next turn.
   Use a separate `agent()` for an independent review.
 - Report increasing values with `await progress({ progress: 1, total: 3 })`.
-  The caller supplies the token. Without one, execution continues silently.
+  Direct calls need a client token for progress notifications. MCP Tasks
+  expose the latest status even without a token.
 - For a confirmation use
   `await elicit({ message: "Proceed?", requestedSchema: z.object({}) })`.
   For choices, use a Zod object with enum IDs. Only `action: "accept"`
@@ -109,7 +110,9 @@ bounded retries and parallelism in TypeScript.
    A trusted project keeps its last valid catalog until the fix loads.
 3. If the current chat still shows an old list, refresh the client's tools
    or tell the user to open a new Codex chat at the same trusted root.
-   Let pending calls finish before closing their chat or reconnecting.
+   Let pending calls and tasks finish before reconnecting. Closing the
+   server connection stops active work and discards task results.
    Leave the installation and client settings unchanged.
-4. If execution is in scope, call the tool once with a representative input
-   and read its result or error directly. Report any unverified steps.
+4. If execution is in scope, call the tool once with a representative input.
+   The client receives the result directly or follows an MCP task by ID.
+   Repeating the call starts a new run. Report any unverified steps.

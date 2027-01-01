@@ -1,8 +1,9 @@
 # Maniple
 
 Maniple runs local TypeScript workflows as MCP tools. A workflow can call
-Codex, start commands and compose other workflows. One tool call returns
-the workflow result or error directly.
+Codex, start commands and compose other workflows. Each workflow has one
+tool. Clients that support [MCP Tasks](#results-and-errors) can track the
+run by ID. Other clients receive the result directly.
 See [VISION.md](VISION.md) for the project goals.
 
 ## Install the Codex plugin
@@ -112,7 +113,7 @@ is missing, refresh the client's tool list or open a new Codex chat at
 the same trusted root. Let active calls finish before closing their chat
 or reconnecting the server. No reinstall or configuration change is needed.
 
-Ask Codex to call `issue_key` with `{"number":42}`. The tool returns
+Ask Codex to call `issue_key` with `{"number":42}`. The final result is
 `{"key":"BUG-42"}`.
 
 ### Disable or migrate
@@ -319,8 +320,10 @@ return exec("npm", ["run", `test:${suite}`]);
 ```
 
 `progress({ progress, total?, message? })` resolves to `void`. Both numbers
-must be finite. Increase `progress` with each update for the same active
-token. The client supplies the token. Without one the update is skipped.
+must be finite. Increase `progress` with each update. Direct calls send
+`notifications/progress` only when the client supplies a `progressToken`.
+Tasks expose the latest update as `statusMessage` even without a token.
+Clients may miss intermediate updates between polls.
 
 `elicit({ message, requestedSchema })` takes a Zod object that can be shown
 as an MCP form. Use enum IDs to choose among objects and look up the object
@@ -489,8 +492,20 @@ notification is sent.
 
 ### Results and errors
 
-Await the original `tools/call` request. It returns the workflow's JSON
-object in `structuredContent` and matching JSON text in `content`. Arrays,
+Both launch modes advertise `io.modelcontextprotocol/tasks` through
+`server/discover` on MCP 2026-07-28. Call the workflow once. Maniple checks
+the client capabilities on each new `tools/call` request.
+
+- If the request declares Tasks, the response contains `resultType: "task"`
+  and a `taskId`. Poll `tasks/get` with that ID. For `input_required`, answer
+  the pending questions by key with `tasks/update`. For `completed`, read
+  the tool result in `result`.
+- Otherwise, including on legacy connections, await the direct tool result.
+  The MCP client can continue a question through `tools/call` with the
+  supplied `requestState` and its answers. This resumes the same execution.
+
+In either mode the final result contains the workflow's JSON object in
+`structuredContent` and matching JSON text in `content`. Arrays,
 scalars and null use a `result` field. A missing return becomes
 `{"result":null}`. Independent requests can finish in any order.
 
@@ -502,21 +517,28 @@ explicit Zod object so every result has the same outer shape.
 
 Validation, execution, timeout, cleanup and invalid JSON results produce
 `isError: true` with an `error` message. If automatic session disposal also
-fails, the original failure appears first. An unknown tool name is a
-protocol error.
+fails, the original failure appears first. A completed task can carry such
+a tool error. An unknown tool name is a protocol error.
 
-Clients migrating from background runs should remove polling and status
-checks. Maniple keeps no result history. Calling a workflow again starts
-new work and may repeat side effects. The Codex plugin sets `tool_timeout_sec`
-to 3600 (one hour) per call. For manual connections, allow enough time in
-your MCP client for the workflow, including agent calls and cleanup.
+Maniple keeps tasks and their results in memory until the stdio connection
+closes. Catalog changes leave existing tasks intact. A fresh call starts
+new work and may repeat side effects.
+
+The client decides whether to wait or continue working while it polls.
+Client timeouts apply independently of the workflow's `timeoutMs`. The
+Codex plugin sets `tool_timeout_sec` to 3600. Polling and answering questions
+never reset the workflow deadline.
 
 ### Cancellation
 
-Cancel the active MCP request to interrupt its commands, agent turns and
-input waits. Dismissing a form returns `{ action: "cancel" }` to the workflow.
-Other requests keep running. A cancelled workflow cannot start new SDK work
-or use a late reply. Cleanup can continue after the client stops waiting.
+Cancel the active request for a direct call. For a task, send `tasks/cancel`
+with its ID. Stopping a poll leaves the task running. Closing the stdio
+connection stops all its runs and discards task results.
+
+Cancelling one run interrupts its commands, agent turns and input waits.
+Other runs continue. Dismissing a question returns `{ action: "cancel" }`
+to the workflow. A cancelled run cannot start new SDK work or use a late
+reply. Cleanup can continue after the client stops waiting.
 
 Maniple starts closing sessions even if a handler or output validator
 is waiting on an unresolved promise. Synchronous JavaScript blocks the event
@@ -576,8 +598,8 @@ Use explicit `.ts` extensions for relative source imports. The build
 emits ESM JavaScript and type declarations in
 `dist/` and excludes tests.
 
-Run `node --test tests/mcp.test.ts` to verify discovery, concurrent runs,
-cancellation and error reporting with an MCP client over stdio.
+Run `node --test tests/mcp.test.ts` to verify discovery, direct calls,
+MCP Tasks, cancellation and error reporting over stdio.
 
 Run `node --test tests/codex.test.ts` to check Codex startup, turn handling,
 interruption, and cleanup.

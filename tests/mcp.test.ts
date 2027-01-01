@@ -15,11 +15,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import manifest from "#plugin" with { type: "json" };
 import {
+  CLIENT_CAPABILITIES_META_KEY,
   Client,
   ProtocolErrorCode,
   ResourceNotFoundError,
   type ClientOptions,
 } from "@modelcontextprotocol/client";
+import {
+  TASKS_EXTENSION_ID,
+  TasksClientExtension,
+} from "@modelcontextprotocol/client/ext/tasks";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { z } from "zod";
 import { watchWorkflows } from "../src/mcp/catalog.ts";
@@ -247,7 +252,7 @@ test("published schemas match parsed objects and wrapped JSON results", async ()
   }
 });
 
-test("MCP delivers each workflow result on its original request", async () => {
+test("direct calls deliver each workflow result on its original request", async () => {
   using dir = project();
   dir.write(
     "work.ts",
@@ -275,6 +280,112 @@ test("MCP delivers each workflow result on its original request", async () => {
   assert.deepEqual(await mcp.call("work", { issue: "3" }), { result: null });
   assert.deepEqual(await first, { next: 2 });
   assert.deepEqual(await mcp.call("work", { issue: "4" }), { result: [4] });
+});
+
+test("each call selects task or direct delivery with the same parsed result and errors", async () => {
+  using dir = project();
+  dir.write(
+    "review.ts",
+    `export default workflow({
+      name: "review", description: "Review", input: z.object({ key: z.string() }),
+      output: z.string().transform(Number).pipe(z.number()),
+      run({ key }) {
+        if (key === "broken") throw new Error("Review failed");
+        return key;
+      },
+    });`,
+  );
+  const tasks = new TasksClientExtension();
+  await using mcp = await connect(dir.cwd, {
+    client: { ...modern, extensions: [tasks] },
+  });
+  await using legacy = await connect(dir.cwd);
+  assert.deepEqual(
+    (await mcp.client.listTools()).tools,
+    (await legacy.client.listTools()).tools,
+  );
+  assert.deepEqual(
+    await resourceUris(mcp.client),
+    await resourceUris(legacy.client),
+  );
+
+  for (const key of ["42", undefined, "broken", "invalid"]) {
+    const params = { name: "review", arguments: { key } };
+    const started = await tasks.callTool(params);
+    assert.equal(started.kind, "task");
+    const direct = await tasks.callTool({
+      ...params,
+      _meta: { [CLIENT_CAPABILITIES_META_KEY]: {} },
+    });
+    assert.equal(direct.kind, "result");
+    if (key === "42")
+      assert.deepEqual(direct.result.structuredContent, { result: 42 });
+    else assert.equal(direct.result.isError, true);
+    const done = await tasks.waitFor(started.task.taskId, {
+      pollIntervalMs: 5,
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(done.status, "completed");
+    assert.equal(done.result.isError, direct.result.isError);
+    assert.deepEqual(
+      done.result.structuredContent,
+      direct.result.structuredContent,
+    );
+    assert.deepEqual(done.result.content, direct.result.content);
+  }
+});
+
+test("a task survives workflow removal and repeated reads run it only once", async (t) => {
+  using dir = project();
+  dir.write(
+    "review.ts",
+    `import { appendFileSync } from "node:fs";
+    import { elicit } from "maniple";
+    export default workflow({
+      name: "review", description: "Review", input: z.object({}),
+      output: z.object({ done: z.boolean().default(true) }),
+      async run() {
+        appendFileSync("calls", "x");
+        await elicit({ message: "Proceed?", requestedSchema: z.object({}) });
+        return {};
+      },
+    });`,
+  );
+  const tasks = new TasksClientExtension();
+  await using mcp = await connect(dir.cwd, {
+    client: {
+      ...modern,
+      extensions: [tasks],
+      capabilities: { elicitation: { form: {} } },
+    },
+  });
+  await mcp.client.listTools();
+  const started = await tasks.callTool({ name: "review" }, { timeout: 3000 });
+  assert.equal(started.kind, "task");
+  const { taskId } = started.task;
+  assert.equal(started.task.ttlMs, null);
+  const pending = await t.waitFor(async () => {
+    const task = await tasks.get(taskId);
+    assert.equal(task.status, "input_required");
+    return task;
+  });
+  rmSync(join(dir.directory, "review.ts"));
+  await t.waitFor(async () =>
+    assert.deepEqual((await mcp.client.listTools()).tools, []),
+  );
+  await assert.rejects(tasks.callTool({ name: "review" }), {
+    code: ProtocolErrorCode.InvalidParams,
+  });
+  const [key] = Object.keys(pending.inputRequests);
+  await tasks.update(taskId, { [key]: { action: "accept" } });
+  const done = await tasks.waitFor(taskId, {
+    pollIntervalMs: 5,
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(done.status, "completed");
+  assert.deepEqual(done.result.structuredContent, { done: true });
+  assert.deepEqual(await tasks.get(taskId), done);
+  assert.equal(readFileSync(join(dir.cwd, "calls"), "utf8"), "x");
 });
 
 test("validation, execution and non-JSON results fail only their own requests", async () => {
@@ -730,7 +841,7 @@ async function resourceUris(client: Client) {
   return (await client.listResources()).resources.map(({ uri }) => uri);
 }
 
-test("manual and plugin discovery publish instructions and the SDK guide without workflows", async () => {
+test("manual and plugin discovery publish instructions, the SDK guide and modern Tasks support", async () => {
   using dir = project();
   const text = readFileSync(
     new URL(
@@ -748,6 +859,10 @@ test("manual and plugin discovery publish instructions and the SDK guide without
         env: { PATH: dir.cwd },
       });
       const { client } = mcp;
+      assert.deepEqual(
+        client.getServerCapabilities()?.extensions?.[TASKS_EXTENSION_ID],
+        options === modern ? {} : undefined,
+      );
       const instructions = client.getInstructions();
       assert.equal(
         instructions,

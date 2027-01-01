@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempDisposableSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
+  CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
   Client,
   InMemoryTransport,
@@ -13,8 +14,18 @@ import {
   type ClientCapabilities,
   type ProgressNotificationParams,
 } from "@modelcontextprotocol/client";
+import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import { InMemoryTaskStore } from "@modelcontextprotocol/server/ext/tasks";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { agent, elicit, exec, progress, workflow, z } from "../src/index.ts";
+import {
+  agent,
+  elicit,
+  exec,
+  progress,
+  session,
+  workflow,
+  z,
+} from "../src/index.ts";
 import type { Harness } from "../src/harnesses/harness.ts";
 import { createServerFactory } from "../src/mcp/server.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
@@ -27,12 +38,38 @@ const visit = {
 const both = { form: {}, url: {} };
 const prompts = { form: () => elicit(confirmation), url: () => elicit(visit) };
 const invalid = { code: ProtocolErrorCode.InvalidParams };
+const child = workflow({
+  name: "child",
+  description: "Nested question",
+  timeoutMs: 10,
+  input: z.object({}),
+  run: prompts.form,
+});
+
+function approvalHarness(requested: () => void): Harness {
+  return {
+    async createSession() {
+      return {
+        startTurn(_, __, approval) {
+          assert.ok(approval);
+          const result = approval
+            .confirm("Run command?", approval.signal)
+            .then((ok) => (ok ? "approved" : "denied"));
+          requested();
+          return { result, async interrupt() {} };
+        },
+        async close() {},
+      };
+    },
+  };
+}
 
 async function connect(
   run: () => unknown,
   {
     legacy = false,
     elicitation = { form: {} },
+    tasks,
     timeoutMs,
     cwd = import.meta.dirname,
     harness = {
@@ -42,6 +79,7 @@ async function connect(
     },
   }: {
     legacy?: boolean;
+    tasks?: TasksClientExtension;
     elicitation?: ClientCapabilities["elicitation"] | false;
     timeoutMs?: number;
     cwd?: string;
@@ -72,6 +110,7 @@ async function connect(
     {
       versionNegotiation: { mode: legacy ? "legacy" : { pin: "2026-07-28" } },
       capabilities: elicitation ? { elicitation } : {},
+      extensions: tasks && [tasks],
     },
   );
   const updates: ProgressNotificationParams[] = [];
@@ -79,7 +118,6 @@ async function connect(
     updates.push(params);
   });
   await client.connect(remote);
-  assert.equal(client.getServerCapabilities()?.tasks, undefined);
 
   return {
     client,
@@ -97,6 +135,45 @@ async function connect(
   };
 }
 
+async function connectTasks(
+  t: TestContext,
+  run: () => unknown,
+  options?: Parameters<typeof connect>[1],
+) {
+  const tasks = new TasksClientExtension();
+  const mcp = await connect(run, { ...options, tasks });
+  return Object.assign(mcp, {
+    tasks,
+    async start(_meta?: { progressToken: number }) {
+      const call = await tasks.callTool(
+        { name: "work", _meta },
+        { timeout: 3000 },
+      );
+      assert.equal(call.kind, "task");
+      return call.task.taskId;
+    },
+    question(id: string, message = confirmation.message) {
+      return t.waitFor(async () => {
+        const task = await tasks.get(id);
+        assert.equal(task.status, "input_required");
+        const entries = Object.entries(task.inputRequests);
+        assert.equal(entries.length, 1);
+        const [key, request] = entries[0];
+        assert.equal(request.method, "elicitation/create");
+        assert.equal(request.params?.message, message);
+        return key;
+      });
+    },
+    result(id: string) {
+      return t.waitFor(async () => {
+        const task = await tasks.get(id);
+        assert.equal(task.status, "completed");
+        return task.result;
+      });
+    },
+  });
+}
+
 function answer(result: CallToolResult, value: unknown = { action: "accept" }) {
   assert.ok(isInputRequiredResult(result));
   assert.ok(result.requestState && result.inputRequests);
@@ -107,6 +184,230 @@ function answer(result: CallToolResult, value: unknown = { action: "accept" }) {
     inputResponses: { [keys[0]]: value },
   };
 }
+
+test("a direct input retry stays direct when it declares Tasks", async (t) => {
+  await using mcp = await connectTasks(t, prompts.form);
+  const retry = answer(
+    await mcp.round({
+      _meta: { [CLIENT_CAPABILITIES_META_KEY]: { elicitation: { form: {} } } },
+    }),
+  );
+  assert.deepEqual((await mcp.round(retry)).structuredContent, {
+    action: "accept",
+    content: {},
+  });
+  await assert.rejects(mcp.round(retry), invalid);
+  assert.equal(mcp.parses, 1);
+});
+
+test("failed task creation never starts a direct run", async (t) => {
+  t.mock.method(InMemoryTaskStore.prototype, "create", async () => {
+    throw new Error("Cannot create task");
+  });
+  await using mcp = await connectTasks(t, () => assert.fail("Unexpected run"));
+  await assert.rejects(mcp.start(), { code: ProtocolErrorCode.InternalError });
+  assert.equal(mcp.parses, 0);
+});
+
+test("task progress stays isolated with or without a token and survives a cancelled poll", async (t) => {
+  let runs = 0;
+  await using mcp = await connectTasks(t, async () => {
+    await progress({ progress: 1 });
+    if (++runs === 1)
+      await progress({ progress: 2, total: 5, message: "Testing" });
+    return elicit(confirmation);
+  });
+  const first = await mcp.start();
+  const key = await mcp.question(first);
+  const other = await mcp.start({ progressToken: 0 });
+  const otherKey = await mcp.question(other);
+  const stop = new AbortController();
+  const poll = mcp.tasks.get(first, { signal: stop.signal });
+  stop.abort();
+  await assert.rejects(poll);
+  assert.equal((await mcp.tasks.get(first)).statusMessage, "2/5 Testing");
+  assert.equal((await mcp.tasks.get(other)).statusMessage, "1");
+  assert.deepEqual(mcp.updates, []);
+  await mcp.tasks.update(first, { [otherKey]: { action: "accept" } });
+  assert.equal(await mcp.question(first), key);
+  await mcp.tasks.cancel(other);
+  await mcp.tasks.update(first, { [key]: { action: "cancel" } });
+  assert.deepEqual((await mcp.result(first)).structuredContent, {
+    action: "cancel",
+  });
+  assert.equal((await mcp.tasks.get(other)).status, "cancelled");
+});
+
+test("a task asks for a URL, form and one-time command approval without replay", async (t) => {
+  const requested = t.mock.fn();
+  await using mcp = await connectTasks(
+    t,
+    async () => {
+      const url = await elicit(visit);
+      const form = await elicit({
+        message: "Choose",
+        requestedSchema: z.object({ choice: z.string().trim() }),
+      });
+      return [url, form, await agent("work")];
+    },
+    { elicitation: both, harness: approvalHarness(requested) },
+  );
+  const id = await mcp.start();
+  const url = await mcp.question(id, visit.message);
+  const snapshot = await mcp.tasks.get(id);
+  assert.equal(snapshot.status, "input_required");
+  assert.equal(snapshot.inputRequests[url].params?.url, visit.url);
+  await mcp.tasks.update(id, { [url]: { action: "accept" } });
+  const form = await mcp.question(id, "Choose");
+  await mcp.tasks.update(id, {
+    [form]: { action: "accept", content: { choice: " dev " } },
+  });
+  const approval = await mcp.question(id, "Run command?");
+  await mcp.tasks.update(id, { [url]: { action: "accept" } });
+  assert.equal(await mcp.question(id, "Run command?"), approval);
+  await mcp.tasks.update(id, { [approval]: { action: "accept" } });
+  assert.deepEqual((await mcp.result(id)).structuredContent, {
+    result: [
+      { action: "accept" },
+      { action: "accept", content: { choice: "dev" } },
+      "approved",
+    ],
+  });
+  assert.equal(requested.mock.callCount(), 1);
+  assert.equal(mcp.parses, 1);
+});
+
+test("task support grants neither form nor URL support", async (t) => {
+  for (const [mode, ask] of Object.entries(prompts)) {
+    const elicitation = { [mode === "form" ? "url" : "form"]: {} };
+    await using mcp = await connectTasks(t, ask, { elicitation });
+    const result = await mcp.result(await mcp.start());
+    assert.equal(result.isError, true);
+    assert.match(JSON.stringify(result.structuredContent), /does not support/);
+  }
+});
+
+test("unexpected confirmation content fails the task's tool result", async (t) => {
+  await using mcp = await connectTasks(t, prompts.form);
+  const id = await mcp.start();
+  const key = await mcp.question(id);
+  await mcp.tasks.update(id, {
+    [key]: { action: "accept", content: { extra: true } },
+  });
+  const result = await mcp.result(id);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent, {
+    error: "Unexpected content in confirmation",
+  });
+});
+
+test("an expired child question leaves its task ready for the parent", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await using mcp = await connectTasks(t, async () => {
+    await assert.rejects(child({}), { name: "TimeoutError" });
+    return elicit({ ...confirmation, message: "Parent?" });
+  });
+  const id = await mcp.start();
+  const childKey = await mcp.question(id);
+  t.mock.timers.tick(10);
+  const parentKey = await mcp.question(id, "Parent?");
+  await mcp.tasks.update(id, { [childKey]: { action: "accept" } });
+  assert.equal(await mcp.question(id, "Parent?"), parentKey);
+  await mcp.tasks.update(id, { [parentKey]: { action: "decline" } });
+  assert.deepEqual((await mcp.result(id)).structuredContent, {
+    action: "decline",
+  });
+});
+
+test("a disconnect rejects pending task input and drops the task", async (t) => {
+  const stopped = Promise.withResolvers<unknown>();
+  await using mcp = await connectTasks(t, () =>
+    elicit(confirmation).catch(stopped.resolve),
+  );
+  const id = await mcp.start();
+  await mcp.question(id);
+  await mcp.client.close();
+  const reason = await stopped.promise;
+  assert.ok(reason instanceof Error);
+  assert.equal(reason.name, "AbortError");
+  await using other = await connectTasks(t, prompts.form);
+  await assert.rejects(other.tasks.get(id), invalid);
+});
+
+test("a task timeout ends input even while automatic cleanup is pending", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cleanup = Promise.withResolvers<void>();
+  const close = t.mock.fn(() => cleanup.promise);
+  await using mcp = await connectTasks(
+    t,
+    async () => {
+      await session();
+      return elicit(confirmation);
+    },
+    {
+      timeoutMs: 100,
+      harness: {
+        async createSession() {
+          return { startTurn: () => assert.fail("Unexpected turn"), close };
+        },
+      },
+    },
+  );
+  const id = await mcp.start();
+  const key = await mcp.question(id);
+  t.mock.timers.tick(60);
+  assert.equal(await mcp.question(id), key);
+  t.mock.timers.tick(40);
+  const result = await mcp.result(id);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent, {
+    error: 'Workflow "work" timed out after 100 ms',
+  });
+  assert.equal(close.mock.callCount(), 1);
+  cleanup.resolve();
+  await mcp.tasks.update(id, { [key]: { action: "accept" } });
+  assert.deepEqual(await mcp.result(id), result);
+});
+
+test("repeated task cancellation wins over a deadline and a late turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<string>();
+  const interrupt = t.mock.fn(async () => {});
+  const close = t.mock.fn(async () => {});
+  let resumed = false;
+  await using mcp = await connectTasks(
+    t,
+    async () => {
+      await agent("work");
+      resumed = true;
+    },
+    {
+      timeoutMs: 100,
+      harness: {
+        async createSession() {
+          return {
+            startTurn() {
+              started.resolve();
+              return { result: late.promise, interrupt };
+            },
+            close,
+          };
+        },
+      },
+    },
+  );
+  const id = await mcp.start();
+  await started.promise;
+  await mcp.tasks.cancel(id);
+  await mcp.tasks.cancel(id);
+  assert.equal(interrupt.mock.callCount(), 1);
+  t.mock.timers.tick(100);
+  late.resolve("late");
+  await t.waitFor(() => assert.equal(close.mock.callCount(), 1));
+  assert.equal((await mcp.tasks.get(id)).status, "cancelled");
+  assert.equal(resumed, false);
+});
 
 for (const legacy of [false, true]) {
   const era = legacy ? "legacy" : "modern";
@@ -260,21 +561,7 @@ for (const legacy of [false, true]) {
         {
           legacy,
           elicitation: both,
-          harness: {
-            async createSession() {
-              return {
-                startTurn(_, __, approval) {
-                  assert.ok(approval);
-                  const result = approval
-                    .confirm("Run command?", approval.signal)
-                    .then((ok) => (ok ? "approved" : "denied"));
-                  requested.resolve();
-                  return { result, async interrupt() {} };
-                },
-                async close() {},
-              };
-            },
-          },
+          harness: approvalHarness(requested.resolve),
         },
       );
       const questions: string[] = [];
@@ -598,13 +885,6 @@ for (const [mode, ask] of Object.entries(prompts)) {
 
 test("a nested form timeout leaves its parent running without an orphaned question", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const child = workflow({
-    name: "child",
-    description: "Nested question",
-    timeoutMs: 10,
-    input: z.object({}),
-    run: () => elicit(confirmation),
-  });
   const next = Promise.withResolvers<unknown>();
   await using mcp = await connect(async () => {
     await assert.rejects(child({}), { name: "TimeoutError" });

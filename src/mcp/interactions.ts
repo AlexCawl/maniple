@@ -22,7 +22,12 @@ import {
   type Server,
   type ServerContext,
 } from "@modelcontextprotocol/server";
+import type {
+  InMemoryTaskStore,
+  TaskHandle,
+} from "@modelcontextprotocol/server/ext/tasks";
 import type { Interactions } from "../runtime/scope.ts";
+import { waitForResult } from "../runtime/timeout.ts";
 import type { ElicitationRequest, FormAnswer } from "../sdk/interactions.ts";
 
 type Request = ServerContext["mcpReq"];
@@ -49,6 +54,72 @@ function invalidContinuation(): never {
     ProtocolErrorCode.InvalidParams,
     "Invalid elicitation continuation",
   );
+}
+
+function inputRequest(
+  prompt: ElicitationRequest,
+  capabilities?: ClientCapabilities,
+) {
+  const modes = capabilities?.elicitation;
+  if (prompt.url !== undefined) {
+    if (!modes?.url) throw new Error("Client does not support URL elicitation");
+    return inputRequired.elicitUrl(prompt);
+  }
+  if (!modes || (!modes.form && modes.url))
+    throw new Error("Client does not support form elicitation");
+  return inputRequired.elicit(prompt);
+}
+
+function readAnswer(
+  answers: Record<string, unknown>,
+  id: string,
+  mode: Question["mode"],
+): FormAnswer {
+  const answer = inputResponse(answers, id);
+  if (answer.kind !== "elicit") invalidContinuation();
+  // inputResponse drops non-object content, which must not become an empty confirmation.
+  const { action } = answer;
+  return mode === "form" && action === "accept"
+    ? { action, content: (answers[id] as { content?: unknown }).content }
+    : { action };
+}
+
+export function taskInteractions(
+  request: Request,
+  handle: TaskHandle,
+  store: InMemoryTaskStore,
+): Interactions {
+  const capabilities = envelope(request)?.[CLIENT_CAPABILITIES_META_KEY];
+  return {
+    progress({ progress, total, message }, signal) {
+      signal.throwIfAborted();
+      const step =
+        total === undefined ? String(progress) : `${progress}/${total}`;
+      return handle.status(message ? `${step} ${message}` : step);
+    },
+    async elicit(prompt, signal) {
+      signal.throwIfAborted();
+      const id = randomUUID();
+      const input = inputRequest(prompt, capabilities);
+      try {
+        const answers = await waitForResult(
+          handle.requireInput({ [id]: input }),
+          signal,
+          "reject",
+        );
+        signal.throwIfAborted();
+        return readAnswer(
+          answers,
+          id,
+          prompt.url === undefined ? "form" : "url",
+        );
+      } finally {
+        // A nested deadline can close this question while the task stays live.
+        if (signal.aborted && !handle.signal.aborted)
+          await store.update(handle.taskId, { [id]: { action: "cancel" } });
+      }
+    },
+  };
 }
 
 export function createInteractions(
@@ -86,7 +157,6 @@ export function createInteractions(
     if (id === undefined && answers === undefined) return;
     if (!id || !answers) invalidContinuation();
     const question = pending.get(id);
-    const answer = inputResponse(answers, id);
     if (
       !question ||
       question.name !== params.name ||
@@ -94,20 +164,13 @@ export function createInteractions(
       !isDeepStrictEqual(
         question.client,
         envelope(request)?.[CLIENT_INFO_META_KEY],
-      ) ||
-      answer.kind !== "elicit"
+      )
     )
       invalidContinuation();
 
+    const answer = readAnswer(answers, id, question.mode);
     pending.delete(id);
-    // inputResponse drops non-object content, which must not become an empty confirmation.
-    const { action } = answer;
-    return question.resume(
-      request,
-      question.mode === "form" && action === "accept"
-        ? { action, content: (answers[id] as { content?: unknown }).content }
-        : { action },
-    );
+    return question.resume(request, answer);
   }
 
   function start(
@@ -137,20 +200,9 @@ export function createInteractions(
         era === "modern"
           ? envelope(active)?.[CLIENT_CAPABILITIES_META_KEY]
           : server.getClientCapabilities();
-      const modes = capabilities?.elicitation;
-      const isUrl = prompt.url !== undefined;
-      if (isUrl && !modes?.url)
-        throw new Error("Client does not support URL elicitation");
-      if (!isUrl && (!modes || (!modes.form && modes.url)))
-        throw new Error("Client does not support form elicitation");
-
       const id = randomUUID();
       const question = inputRequired({
-        inputRequests: {
-          [id]: isUrl
-            ? inputRequired.elicitUrl(prompt)
-            : inputRequired.elicit(prompt),
-        },
+        inputRequests: { [id]: inputRequest(prompt, capabilities) },
         requestState: sign(id),
       });
       const progressToken = active._meta?.progressToken;
@@ -159,7 +211,7 @@ export function createInteractions(
         name,
         args,
         client: envelope(active)?.[CLIENT_INFO_META_KEY],
-        mode: isUrl ? "url" : "form",
+        mode: prompt.url === undefined ? "form" : "url",
         resume(request, value) {
           if (era === "modern") {
             active = request;

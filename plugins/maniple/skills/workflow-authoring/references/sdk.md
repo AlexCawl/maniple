@@ -13,7 +13,7 @@ and its optional sibling Markdown. Keep secrets out of both.
 ## Define a tool
 
 Save this example as `issue-number.ts`. Calling `issue_number` with
-`{"key":"BUG-42"}` returns `{"result":42}` over MCP.
+`{"key":"BUG-42"}` produces the final MCP result `{"result":42}`.
 
 ```ts
 import { workflow, z } from "maniple";
@@ -47,6 +47,12 @@ export default workflow({
   and call it inside another handler. For example,
   `await issueNumber({ key: "BUG-42" })` validates both schemas and returns
   the number `42` directly. Without `output`, TypeScript infers the result.
+
+Invoke the tool once. If the client declares MCP Tasks, it receives a
+`taskId` and uses `tasks/get` to read status, questions and the final result.
+It answers questions with `tasks/update`. Other clients receive the result
+directly. Both paths use the same workflow code and require separate
+client support for forms and URLs.
 
 ## Ask agents for a review
 
@@ -138,8 +144,9 @@ export default workflow({
   or loopback HTTP and omit credentials. Unsupported elicitation modes and
   invalid answers reject the call.
 - `progress({ progress, total?, message? })` accepts finite numbers. Increase
-  `progress` for each update. The client supplies the token. Without one,
-  updates are skipped.
+  `progress` for each update. Direct calls send notifications only with a
+  client progress token. Tasks expose the latest update as `statusMessage`
+  with or without a token.
 - `exec(command, args?, options?)` starts a program in the project directory
   with host permissions. Pass arguments as separate strings. It returns an
   `ExecResult` with UTF-8 `stdout`, `stderr` and `exitCode`. Nonzero exits are
@@ -151,6 +158,8 @@ Set `timeoutMs` to an integer from 1 to 2,147,483,647 milliseconds. Omit
 it to add no limit. A workflow deadline covers validation, nested calls
 and input waits. The top-level deadline also covers automatic cleanup.
 A nested workflow can set a shorter deadline for its own work.
+Client timeouts apply independently. Polling and answering questions
+leave the workflow deadline unchanged.
 
 Pass `{ timeoutMs }` (`TimeoutOptions`) to `session` for opening, as the
 second argument to `agent` or `session.run` for one call, or as the third
@@ -158,3 +167,8 @@ argument to `exec` for one command. Expiry rejects with `TimeoutError`,
 which exposes `timeoutMs`. Catch a step timeout only if the workflow can
 recover within its remaining time. Cancellation interrupts SDK work with
 `AbortError`. Existing file changes remain in place.
+
+Cancel a direct request or use `tasks/cancel` for a task. Stopping a poll
+leaves the task running. Dismissing a question returns `{ action: "cancel" }`
+to the workflow. Closing the stdio connection stops all its runs and
+clears the task results held in memory.

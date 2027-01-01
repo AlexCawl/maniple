@@ -6,8 +6,9 @@ it as a typed MCP tool from any supported agent.
 
 For example, a developer asks for a bug fix. The workflow gives the issue to
 an agent, runs the tests, and requests an independent review. It can return
-feedback to the same agent and retry up to a limit. The calling agent
-receives the result or error in the original tool call.
+feedback to the same agent and retry up to a limit. The agent invokes the
+workflow once. Clients that declare MCP Tasks track the run by ID and
+retrieve its result or error. Other clients receive it directly.
 
 ## Principles
 
