@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import type { Harness } from "../harnesses/harness.ts";
 import { manageSession } from "./session.ts";
-import { runInScope, type WorkflowLimit } from "./scope.ts";
+import { runInScope, type Interactions, type WorkflowLimit } from "./scope.ts";
 
 type Runnable<Input, Result> = ((input: Input) => Promise<Result>) & {
   readonly meta?: WorkflowLimit;
@@ -20,8 +20,15 @@ export function createRuntime(options: { cwd: string; harness: Harness }) {
     workflow: Runnable<Input, Result>,
     input: NoInfer<Input>,
     parent: AbortSignal = new AbortController().signal,
+    interactions?: Interactions,
   ): Promise<Result> {
-    return runInScope(project, workflow.meta, parent, () => workflow(input));
+    return runInScope(
+      project,
+      workflow.meta,
+      parent,
+      () => workflow(input),
+      interactions,
+    );
   }
 
   return { ...project, run } as const;

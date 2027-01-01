@@ -1,10 +1,26 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type {
+  FormAnswer,
+  FormRequest,
+  ProgressUpdate,
+} from "../sdk/interactions.ts";
 import type { ManagedSession } from "./session.ts";
 import { waitForResult, withDeadline, type TimeoutOptions } from "./timeout.ts";
 
 export interface Project {
   readonly cwd: string;
   readonly createSession: (owner?: AbortSignal) => Promise<ManagedSession>;
+}
+
+export interface Interactions {
+  progress?(update: ProgressUpdate, signal: AbortSignal): Promise<void>;
+  elicit?(request: FormRequest, signal: AbortSignal): Promise<FormAnswer>;
+}
+
+export interface InteractionContext {
+  readonly receiver: Interactions;
+  readonly signal: AbortSignal;
+  readonly forms: { next: Promise<void> };
 }
 
 interface RunScope extends Project {
@@ -15,6 +31,7 @@ interface RunScope extends Project {
 interface Context extends TimeoutOptions {
   readonly run?: RunScope;
   readonly signal: AbortSignal;
+  readonly interactions?: InteractionContext;
 }
 
 export type WorkflowLimit = TimeoutOptions & { readonly name: string };
@@ -26,6 +43,10 @@ export function currentRun() {
 
 export function currentSignal() {
   return contexts.getStore()?.signal;
+}
+
+export function currentInteractions() {
+  return contexts.getStore()?.interactions;
 }
 
 export function checkActive() {
@@ -44,17 +65,43 @@ export function trackOperation<T>(operation: Promise<T>): Promise<T> {
   return operation;
 }
 
+async function invoke<T>(
+  context: Context,
+  work: () => Promise<T>,
+  receiver = context.interactions?.receiver,
+) {
+  if (!receiver) return contexts.run(context, work);
+  // A forgotten question cannot outlive its handler, even on success.
+  const end = new AbortController();
+  const signals = [context.signal, end.signal];
+  if (context.interactions) signals.push(context.interactions.signal);
+  const interactions = {
+    receiver,
+    signal: AbortSignal.any(signals),
+    forms: context.interactions?.forms ?? { next: Promise.resolve() },
+  };
+  try {
+    return await contexts.run({ ...context, interactions }, work);
+  } finally {
+    end.abort();
+  }
+}
+
 export async function inWorkflow<T>(
   meta: WorkflowLimit | undefined,
   work: () => Promise<T>,
 ): Promise<T> {
   checkActive();
   const parent = contexts.getStore();
-  if (meta?.timeoutMs === undefined) return work();
+  if (
+    meta?.timeoutMs === undefined ||
+    (parent?.timeoutMs !== undefined && parent.timeoutMs <= meta.timeoutMs)
+  ) {
+    return parent?.interactions ? invoke(parent, work) : work();
+  }
   const ms = meta.timeoutMs;
-  if (parent?.timeoutMs !== undefined && parent.timeoutMs <= ms) return work();
   return withDeadline(`Workflow "${meta.name}"`, ms, parent?.signal, (signal) =>
-    contexts.run({ ...parent, signal, timeoutMs: ms }, work),
+    invoke({ ...parent, signal, timeoutMs: ms }, work),
   );
 }
 
@@ -63,6 +110,7 @@ export function runInScope<T>(
   meta: WorkflowLimit | undefined,
   parent: AbortSignal,
   work: () => Promise<T>,
+  interactions?: Interactions,
 ) {
   async function execute() {
     const context = contexts.getStore()!;
@@ -78,7 +126,7 @@ export function runInScope<T>(
     try {
       // Start disposal even when the handler itself never settles.
       const result = await waitForResult(
-        contexts.run({ ...context, run, signal }, work),
+        invoke({ ...context, run, signal }, work, interactions),
         signal,
         "reject",
       );

@@ -31,7 +31,7 @@ test("the runtime opens sessions on demand in the selected project", async (t) =
 test("MCP looks for workflows relative to the project root", () => {
   assert.equal(
     workflowDirectory(resolve("project")),
-    resolve("project", ".agents", "workflows"),
+    resolve("project", ".agents", "maniple"),
   );
 });
 

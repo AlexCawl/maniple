@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdtempDisposableSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import manifest from "#plugin" with { type: "json" };
@@ -11,6 +13,7 @@ test(
   "the built MCP server runs extract_issues with local Codex",
   { timeout: 180_000 },
   async (t) => {
+    using home = mkdtempDisposableSync(resolve(tmpdir(), "maniple mcp "));
     const client = new Client({
       name: "maniple-integration",
       version: manifest.version,
@@ -19,7 +22,11 @@ test(
       command: process.execPath,
       args: [resolve(root, "dist/mcp/stdio.js")],
       cwd: resolve(root, "examples"),
-      env: process.env.CODEX_HOME ? { CODEX_HOME: process.env.CODEX_HOME } : {},
+      env: {
+        HOME: home.path,
+        USERPROFILE: home.path,
+        CODEX_HOME: process.env.CODEX_HOME || resolve(homedir(), ".codex"),
+      },
     });
     const options = { signal: t.signal, timeout: 10_000 };
 

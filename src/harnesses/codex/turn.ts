@@ -1,12 +1,15 @@
 import { z } from "zod";
-import type { HarnessTurn } from "../harness.ts";
+import type { CommandApproval, HarnessTurn } from "../harness.ts";
 import type { CodexClient, CodexEvent } from "./client.ts";
 
-const agentMessage = z.object({
-  type: z.literal("agentMessage"),
-  text: z.string(),
-  phase: z.string().nullish(),
-});
+const completedItem = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("agentMessage"),
+    text: z.string(),
+    phase: z.string().nullish(),
+  }),
+  z.object({ type: z.literal("commandExecution"), id: z.string().min(1) }),
+]);
 
 const outcome = z.object({
   status: z.enum(["completed", "failed", "interrupted"]),
@@ -18,8 +21,11 @@ export function startTurn(
   threadId: string,
   prompt: string,
   outputSchema?: object,
+  approval?: CommandApproval,
 ): HarnessTurn {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
+  const questions = new AbortController();
+  const commands = new Map<string, AbortController | null>();
   const early: CodexEvent[] = [];
   let turnId: string | undefined;
   let interrupting: Promise<void> | undefined;
@@ -35,9 +41,14 @@ export function startTurn(
 
     if ("item" in event) {
       if (event.turnId !== turnId) return;
-      const message = agentMessage.safeParse(event.item);
-      if (!message.success) return;
-      const { phase, text } = message.data;
+      const item = completedItem.safeParse(event.item);
+      if (!item.success) return;
+      if (item.data.type === "commandExecution") {
+        commands.get(item.data.id)?.abort();
+        commands.set(item.data.id, null);
+        return;
+      }
+      const { phase, text } = item.data;
       if (phase === "final_answer") finalAnswer = text;
       if (phase == null) unphased = text;
       return;
@@ -63,7 +74,25 @@ export function startTurn(
   }
 
   // Notifications can arrive before the turn/start response supplies the ID.
-  const unsubscribe = client.subscribe(threadId, { onEvent, reject });
+  const unsubscribe = client.subscribe(threadId, {
+    onEvent,
+    reject,
+    async commandApproval(id, itemId) {
+      if (!approval || (await started) !== id) return;
+      const item = commands.get(itemId);
+      if (item === null) return;
+      const command = item ?? new AbortController();
+      commands.set(itemId, command);
+      return {
+        ...approval,
+        signal: AbortSignal.any([
+          approval.signal,
+          questions.signal,
+          command.signal,
+        ]),
+      };
+    },
+  });
   const started = client
     .request("turn/start", {
       threadId,
@@ -88,9 +117,11 @@ export function startTurn(
   return {
     result: promise.finally(() => {
       finished = true;
+      questions.abort();
       unsubscribe();
     }),
     interrupt() {
+      questions.abort();
       return (interrupting ??= sendInterrupt());
     },
   };

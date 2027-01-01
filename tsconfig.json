@@ -15,7 +15,7 @@
     "src",
     "scripts",
     "tests",
-    "examples/.agents/workflows",
+    "examples/.agents/maniple",
     "plugins/maniple/skills/workflow-authoring/assets"
   ]
 }

@@ -13,6 +13,7 @@ import { createCodexClient } from "../src/harnesses/codex/client.ts";
 import { createCodexHarness } from "../src/harnesses/codex/codex.ts";
 import { agent, session, TimeoutError, z } from "../src/index.ts";
 import { createRuntime } from "../src/runtime/runtime.ts";
+import type { FormAnswer } from "../src/sdk/interactions.ts";
 
 function project(mode = "normal", replacement = mode) {
   const resources = new AsyncDisposableStack();
@@ -281,9 +282,14 @@ test("failed, interrupted and incomplete turns reject and release the thread", a
   }, {});
 });
 
-test("server requests receive denials without consuming a pending RPC or blocking the turn", async () => {
+test("server requests receive denials without consuming a pending RPC or blocking the turn", async (t) => {
   await using runtime = project("approvals");
-  assert.equal(await runtime.run(() => agent("check"), {}), "continued");
+  const elicit = t.mock.fn(async () => ({ action: "accept" }) as const);
+  assert.equal(
+    await runtime.run(() => agent("check"), {}, undefined, { elicit }),
+    "continued",
+  );
+  assert.equal(elicit.mock.callCount(), 0);
   const messages = runtime.messages();
   const start = messages.find((m) => m.method === "turn/start");
   assert.deepEqual(
@@ -298,6 +304,188 @@ test("server requests receive denials without consuming a pending RPC or blockin
       },
     ],
   );
+});
+
+test("parallel command approvals stay with the requesting turn and caller", async () => {
+  await using runtime = project("commands");
+  const firstQuestion = Promise.withResolvers<string>();
+  const answer = Promise.withResolvers<FormAnswer>();
+  const first = runtime.run(() => agent("shared"), {}, undefined, {
+    elicit({ message }) {
+      firstQuestion.resolve(message);
+      return answer.promise;
+    },
+  });
+  const message = await firstQuestion.promise;
+  assert.ok(message.includes("npm run shared -- thread-1"));
+  assert.ok(message.includes(runtime.cwd));
+  assert.ok(message.includes("Run the checks"));
+  const second = await runtime.run(
+    async () => {
+      const worker = await session();
+      return worker.run("shared");
+    },
+    {},
+    undefined,
+    {
+      async elicit({ message }) {
+        assert.ok(message.includes("npm run shared -- thread-2"));
+        return { action: "accept" };
+      },
+    },
+  );
+  assert.equal(second, "accept");
+  answer.resolve({ action: "decline" });
+  assert.equal(await first, "decline");
+  const [a, b] = runtime.messages("turn/start");
+  assert.deepEqual(
+    runtime.messages().filter((m) => m.result),
+    [
+      { id: b.id, result: { decision: "accept" } },
+      { id: a.id, result: { decision: "decline" } },
+    ],
+  );
+});
+
+test("only explicit, valid one-time confirmations approve commands", async () => {
+  await using runtime = project("commands");
+  assert.equal(await runtime.run(() => agent("no forms"), {}), "decline");
+  const answers: (FormAnswer | Error)[] = [
+    { action: "cancel" },
+    { action: "accept", content: { approved: true } },
+    new Error("Unsupported form"),
+    { action: "accept", content: {} },
+  ];
+  await runtime.run(
+    async () => {
+      const worker = await session();
+      assert.equal(await worker.run("cancelled"), "decline");
+      assert.equal(await worker.run("invalid"), "decline");
+      assert.equal(await worker.run("failed form"), "decline");
+      assert.equal(await worker.run("early"), "accept");
+    },
+    {},
+    undefined,
+    {
+      async elicit() {
+        const answer = answers.shift()!;
+        if (answer instanceof Error) throw answer;
+        return answer;
+      },
+    },
+  );
+  assert.equal(answers.length, 0);
+});
+
+test("ambiguous, unsupported or unrelated requests are declined", async (t) => {
+  await using runtime = project("commands");
+  const elicit = t.mock.fn(() => new Promise<FormAnswer>(() => {}));
+  await runtime.run(
+    async () => {
+      const worker = await session();
+      for (const prompt of [
+        "wrong turn",
+        "wrong thread",
+        "missing item",
+        "stale item",
+        "missing command",
+        "missing cwd",
+        "extra permissions",
+        "network",
+        "policy only",
+        "stdin",
+        "checkpoint",
+      ]) {
+        assert.equal(await worker.run(prompt), "decline", prompt);
+      }
+      assert.equal(elicit.mock.callCount(), 0);
+      assert.equal(await worker.run("duplicate"), "decline");
+    },
+    {},
+    undefined,
+    { elicit },
+  );
+});
+
+test("completing a command invalidates only its own pending approval", async () => {
+  await using runtime = project("commands");
+  for (const prompt of ["finish item", "finish sibling"]) {
+    const pending = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<FormAnswer>();
+    const result = runtime.run(() => agent(prompt), {}, undefined, {
+      elicit(_, signal) {
+        pending.resolve(signal);
+        return answer.promise;
+      },
+    });
+    const signal = await pending.promise;
+    await runtime.run(() => agent("resolve"), {});
+    const expired = signal.aborted;
+    answer.resolve({ action: "accept" });
+    const completed = prompt === "finish item";
+    assert.equal(await result, completed ? "decline" : "accept");
+    assert.equal(expired, completed);
+  }
+});
+
+test("a resolved approval cannot answer another request with the same ID", async () => {
+  await using runtime = project("commands");
+  const old = Promise.withResolvers<FormAnswer>();
+  const pending = Promise.withResolvers<AbortSignal>();
+  const second = Promise.withResolvers<FormAnswer>();
+  const retry = Promise.withResolvers<void>();
+  const result = runtime.run(() => agent("pending"), {}, undefined, {
+    elicit({ message }, signal) {
+      if (message.includes("retry")) {
+        retry.resolve();
+        return second.promise;
+      }
+      pending.resolve(signal);
+      return old.promise;
+    },
+  });
+  const signal = await pending.promise;
+  await runtime.run(() => agent("resolve"), {});
+  await retry.promise;
+  assert.equal(signal.aborted, true);
+  old.resolve({ action: "accept" });
+  second.resolve({ action: "cancel" });
+  assert.equal(await result, "decline");
+  assert.deepEqual(
+    runtime
+      .messages()
+      .filter((m) => m.result)
+      .map((m) => m.result),
+    [{ decision: "decline" }],
+  );
+});
+
+test("ended turns and cancelled runs close their forms and ignore late acceptances", async () => {
+  for (const cancel of [false, true]) {
+    await using runtime = project("commands");
+    const controller = new AbortController();
+    const asked = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<FormAnswer>();
+    const call = runtime.run(() => agent("pending"), {}, controller.signal, {
+      elicit(_, signal) {
+        asked.resolve(signal);
+        return answer.promise;
+      },
+    });
+    const signal = await asked.promise;
+    if (cancel) {
+      controller.abort();
+      await assert.rejects(call, { name: "AbortError" });
+      assert.equal(runtime.messages("turn/interrupt").length, 1);
+    } else {
+      await runtime.run(() => agent("release"), {});
+      assert.equal(await call, "finished");
+    }
+    assert.equal(signal.aborted, true);
+    answer.resolve({ action: "accept" });
+    await runtime.run(() => agent("release"), {});
+    assert.ok(!runtime.messages().some((m) => m.result?.decision === "accept"));
+  }
 });
 
 test("an immediate interrupt waits for the turn ID and sends one request per turn", async () => {

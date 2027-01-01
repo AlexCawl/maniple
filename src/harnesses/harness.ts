@@ -3,8 +3,17 @@ export interface Harness {
 }
 
 export interface HarnessSession {
-  startTurn(prompt: string, outputSchema?: object): HarnessTurn;
+  startTurn(
+    prompt: string,
+    outputSchema?: object,
+    approval?: CommandApproval,
+  ): HarnessTurn;
   close(): Promise<void>;
+}
+
+export interface CommandApproval {
+  readonly signal: AbortSignal;
+  confirm(message: string, signal: AbortSignal): Promise<boolean>;
 }
 
 export interface HarnessTurn {

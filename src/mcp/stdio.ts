@@ -1,14 +1,13 @@
 import { Console } from "node:console";
 import { finished } from "node:stream/promises";
 import { parseArgs } from "node:util";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import {
-  serveStdio,
-  StdioServerTransport,
-} from "@modelcontextprotocol/server/stdio";
-import { createCodexHarness } from "../harnesses/codex/codex.ts";
-import { discoverPluginWorkflows } from "../plugin/discovery.ts";
+  createCodexHarness,
+  isTrustedProject,
+} from "../harnesses/codex/codex.ts";
 import { createRuntime } from "../runtime/runtime.ts";
-import { discoverWorkflows } from "./discovery.ts";
+import { watchWorkflows } from "./catalog.ts";
 import { createServerFactory } from "./server.ts";
 
 // Keep stdout reserved for MCP, including during workflow module evaluation.
@@ -18,19 +17,11 @@ const { values } = parseArgs({
   options: { "codex-plugin": { type: "boolean" } },
 });
 const cwd = process.cwd();
-const plugin = values["codex-plugin"];
-const workflows = plugin
-  ? await discoverPluginWorkflows(cwd)
-  : await discoverWorkflows(cwd);
+await using catalog = await watchWorkflows(
+  cwd,
+  values["codex-plugin"] ? isTrustedProject : undefined,
+);
 await using harness = createCodexHarness();
 const runtime = createRuntime({ cwd, harness });
-const createServer = createServerFactory(workflows, runtime);
-if (plugin) {
-  // Codex pools stateless servers across threads. Use a session per catalog.
-  const server = createServer();
-  server.onerror = console.error;
-  await server.connect(new StdioServerTransport());
-} else {
-  serveStdio(createServer, { onerror: console.error });
-}
+serveStdio(createServerFactory(catalog, runtime), { onerror: console.error });
 await finished(process.stdin, { writable: false });

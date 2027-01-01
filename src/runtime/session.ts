@@ -1,7 +1,14 @@
 import { addAbortListener } from "node:events";
-import type { HarnessSession, HarnessTurn } from "../harnesses/harness.ts";
+import { z } from "zod";
+import type {
+  CommandApproval,
+  HarnessSession,
+  HarnessTurn,
+} from "../harnesses/harness.ts";
+import { requestForm } from "./form.ts";
 import {
   checkActive,
+  currentInteractions,
   currentRun,
   currentSignal,
   trackOperation,
@@ -29,6 +36,25 @@ function activeRun() {
   const run = currentRun();
   if (!run) throw new Error("Agent calls require an active workflow run");
   return run;
+}
+
+function commandApproval(turn: AbortSignal): CommandApproval | undefined {
+  // Capture the caller before a shared harness dispatches the request.
+  const interactions = currentInteractions();
+  if (!interactions?.receiver.elicit) return;
+  return {
+    signal: AbortSignal.any([turn, interactions.signal]),
+    async confirm(message, signal) {
+      const answer = await requestForm(
+        {
+          message,
+          requestedSchema: z.object({}),
+        },
+        { ...interactions, signal },
+      );
+      return answer.action === "accept";
+    },
+  };
 }
 
 async function finishTurn(
@@ -70,10 +96,13 @@ export function manageSession(handle: HarnessSession, owner?: AbortSignal) {
         : (owner ?? caller);
     using limit = deadline("session.run()", timeoutMs, parent);
     const { signal } = limit;
-    const turn =
-      typeof request === "string"
-        ? handle.startTurn(request)
-        : handle.startTurn(request.prompt, request.outputSchema);
+    const { prompt, outputSchema } =
+      typeof request === "string" ? { prompt: request } : request;
+    const turn = handle.startTurn(
+      prompt,
+      outputSchema,
+      commandApproval(signal),
+    );
     const result = finishTurn(turn, request, signal).finally(() => {
       active = undefined;
     });

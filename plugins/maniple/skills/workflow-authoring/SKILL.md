@@ -1,6 +1,6 @@
 ---
 name: workflow-authoring
-description: Create, edit or debug a Maniple TypeScript workflow in .agents/workflows, including Zod inputs, agent calls, commands and MCP discovery. For an existing workflow invocation, use its MCP tool directly.
+description: Create, edit or debug a Maniple TypeScript workflow in .agents/maniple or ~/.agents/maniple, including Zod inputs, agent calls, commands and MCP discovery. For an existing workflow invocation, use its MCP tool directly.
 ---
 
 # Write a Maniple workflow
@@ -10,12 +10,22 @@ for names and conventions. The plugin includes the SDK and compiler.
 Create only requested workflow sources. Leave project settings, dependencies
 and any manual MCP registration intact. If tools are missing, check
 `codex mcp get maniple --json` at that root. Respect disabled servers.
+The plugin requires confirmed project trust for both locations.
 
 ## Define the tool
 
-Adapt [the starter](assets/issue-key.ts) in a real `.ts` file directly under
-`.agents/workflows/`. For edits, preserve the tool name and input contract
-unless the requested change requires otherwise.
+Adapt [the starter](assets/issue-key.ts) in a regular `.ts` file directly
+under `.agents/maniple/` for this project or `~/.agents/maniple/` for a
+user-wide workflow. Both run in the calling project's working directory.
+Check both locations for the declared name. Project definitions override
+user definitions. Duplicates within one directory fail validation.
+Preserve the tool name and input contract unless a change is requested.
+
+For migrations, move the requested files and helpers from the old
+`.agents/workflows/` directory to `.agents/maniple/`. The server ignores
+the old path. Review imports before writing files. Discovery runs module
+code with host permissions at startup and on edits. Agents use local Codex
+settings and may edit files even when the calling chat is read-only.
 
 - Default-export one `workflow({ name, description, input, run })` per file.
   Import SDK functions and `z` from `"maniple"`. Use ESM, erasable TypeScript
@@ -24,7 +34,7 @@ unless the requested change requires otherwise.
   Describe when to call the tool.
 - Use a Zod object representable as JSON Schema. Defaults and transforms
   apply before `run`. Return JSON data. Throw an error for a failed run.
-- Keep side effects inside `run`. Discovery imports every workflow at startup.
+- Keep side effects inside `run`.
   Put shared helpers in a subdirectory. Reserve stdout for MCP.
 
 ## Compose the steps
@@ -38,6 +48,14 @@ bounded retries and parallelism in TypeScript.
 - For continuity, use `await using worker = await session()` inside an async
   handler. Await each `worker.run(prompt)` before starting the next turn.
   Use a separate `agent()` for an independent review.
+- Report increasing values with `await progress({ progress: 1, total: 3 })`.
+  The caller supplies the token. Without one, execution continues silently.
+- For a confirmation use
+  `await elicit({ message: "Proceed?", requestedSchema: z.object({}) })`.
+  For choices, use a Zod object with enum IDs. Only `action: "accept"`
+  supplies `content`. Handle `"decline"` and `"cancel"` explicitly. Waiting
+  counts toward the workflow deadline. Clients without form support cause
+  `elicit()` to reject.
 - `await exec("npm", ["test"], { timeoutMs: 60_000 })` returns
   `{ exitCode, stdout, stderr }`. Pass arguments separately. Check
   `exitCode === 0` explicitly. A signal gives `null`.
@@ -50,21 +68,22 @@ bounded retries and parallelism in TypeScript.
 
 1. Replace `<skill-directory>` with the absolute directory containing this
    installed SKILL.md. Pass the actual workflow files to the bundled checker.
-   It checks types and imported helpers without executing project code.
+   It checks types and imported helpers without executing workflow code.
+   Use `"$HOME/.agents/maniple/issue-key.ts"` for a user-wide starter.
 
    ```sh
-   node "<skill-directory>/../../dist/plugin/check.js" .agents/workflows/issue-key.ts
+   node "<skill-directory>/../../dist/plugin/check.js" .agents/maniple/issue-key.ts
    ```
 
    The plugin resolves `"maniple"` internally. Editor completion requires
-   separate project support. A manual server uses its own project SDK.
+   separate project support. A manual server uses its own SDK.
 
-2. Review all imports before reconnecting. Discovery runs module code with
-   host permissions. Agents use local Codex settings and may edit files
-   even when the calling chat is read-only.
-3. After creating or editing a workflow, tell the user to open a new Codex
-   chat at the same root. The current chat keeps its original tools. Finish
-   pending calls before closing it. Restarting the server can interrupt them.
-4. In the new chat check the published name and schema. If execution is in
-   scope, call the tool once with a representative input and read its result
-   or error directly. Report any unverified steps.
+2. The server watches both directories and their helpers. Check the published
+   name and schema. On a failed reload, check stderr and fix the source.
+   A trusted project keeps its last valid catalog until the fix loads.
+3. If the current chat still shows an old list, refresh the client's tools
+   or tell the user to open a new Codex chat at the same trusted root.
+   Let pending calls finish before closing their chat or reconnecting.
+   Leave the installation and client settings unchanged.
+4. If execution is in scope, call the tool once with a representative input
+   and read its result or error directly. Report any unverified steps.

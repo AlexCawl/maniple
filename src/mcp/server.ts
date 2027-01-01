@@ -1,18 +1,16 @@
-import { addAbortListener } from "node:events";
 import {
   ProtocolError,
   ProtocolErrorCode,
   Server,
   type CallToolResult,
-  type Tool,
+  type McpRequestContext,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import plugin from "#plugin" with { type: "json" };
 import type { createRuntime } from "../runtime/runtime.ts";
-import type { WorkflowMetadata } from "../sdk/workflow.ts";
-import type { WorkflowRegistry } from "./discovery.ts";
+import type { WorkflowCatalog } from "./catalog.ts";
+import { createInteractions } from "./interactions.ts";
 
-const objectSchema = z.looseObject({ type: z.literal("object") });
 const json = z.json();
 
 function resultPayload(value: unknown) {
@@ -39,18 +37,6 @@ function errorMessage(error: unknown): string {
   }
 }
 
-function toTool({ name, description, input }: WorkflowMetadata): Tool {
-  try {
-    const schema = z.toJSONSchema(input, { io: "input" });
-    return { name, description, inputSchema: objectSchema.parse(schema) };
-  } catch (cause) {
-    throw new Error(
-      `MCP workflow "${name}" needs an object input representable in JSON Schema`,
-      { cause },
-    );
-  }
-}
-
 function reply(payload: object, isError = false): CallToolResult {
   return {
     structuredContent: payload,
@@ -60,44 +46,53 @@ function reply(payload: object, isError = false): CallToolResult {
 }
 
 export function createServerFactory(
-  workflows: WorkflowRegistry,
+  catalog: WorkflowCatalog,
   runtime: ReturnType<typeof createRuntime>,
 ) {
-  const tools = Array.from(workflows.values(), (workflow) =>
-    toTool(workflow.meta),
-  );
-  return () => {
+  return ({ era }: McpRequestContext) => {
+    const calls = createInteractions(era, (error) =>
+      reply({ error: errorMessage(error) }, true),
+    );
     const server = new Server(
       { name: plugin.name, version: plugin.version },
-      { capabilities: { tools: {} } },
-    );
-    server.setRequestHandler("tools/list", () => ({ tools }));
-    server.setRequestHandler(
-      "tools/call",
-      async ({ params: { name, arguments: args } }, { mcpReq }) => {
-        const workflow = workflows.get(name);
-        if (!workflow) {
-          throw new ProtocolError(
-            ProtocolErrorCode.InvalidParams,
-            `Unknown workflow: ${name}`,
-          );
-        }
-        mcpReq.signal.throwIfAborted();
-        const request = new AbortController();
-        // MCP cancellation reasons can be strings. SDK callers expect AbortError.
-        const cancellation = addAbortListener(mcpReq.signal, () =>
-          request.abort(),
-        );
-        try {
-          const value = await runtime.run(workflow, args ?? {}, request.signal);
-          return reply(resultPayload(value));
-        } catch (error) {
-          return reply({ error: errorMessage(error) }, true);
-        } finally {
-          cancellation[Symbol.dispose]();
-        }
+      {
+        capabilities: { tools: { listChanged: true } },
+        requestState: { verify: calls.verify },
       },
     );
+    if (era === "legacy") calls.bindLegacy(server);
+    const unsubscribe = catalog.subscribe(() => server.sendToolListChanged());
+    server.onclose = () => {
+      unsubscribe();
+      calls.close();
+    };
+    server.setRequestHandler("tools/list", () => ({ tools: catalog.tools }));
+    server.setRequestHandler("tools/call", ({ params }, { mcpReq }) => {
+      mcpReq.signal.throwIfAborted();
+      const continuation = calls.resume(params, mcpReq);
+      if (continuation) return continuation;
+      const workflow = catalog.workflows.get(params.name);
+      if (!workflow) {
+        throw new ProtocolError(
+          ProtocolErrorCode.InvalidParams,
+          `Unknown workflow: ${params.name}`,
+        );
+      }
+      return calls.start(
+        server,
+        params,
+        mcpReq,
+        async (signal, interactions) => {
+          const value = await runtime.run(
+            workflow,
+            structuredClone(params.arguments ?? {}),
+            signal,
+            interactions,
+          );
+          return reply(resultPayload(value));
+        },
+      );
+    });
     return server;
   };
 }

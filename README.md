@@ -45,8 +45,9 @@ Workflow code and `exec()` retain host permissions.
 
 Open Codex at a project root explicitly trusted in your Codex profile.
 The plugin checks the exact directory against the user and effective
-configuration before importing any workflow. If Codex cannot confirm trust,
-Maniple lists no tools. Open the trusted root directly
+configuration before importing any workflow at startup and on refresh.
+If Codex cannot confirm trust, Maniple exposes neither project nor user
+workflows. Open the trusted root directly
 when working in a subdirectory. Try this request.
 
 > Use the Maniple workflow-authoring skill to create an issue_key workflow
@@ -81,26 +82,43 @@ Check the installed version with `codex plugin list --marketplace maniple --json
 
 ### Check and refresh workflows
 
+Put project workflows in `.agents/maniple/`. Use `~/.agents/maniple/` for
+workflows you want in every trusted project. Both run in the current
+project's working directory. A project workflow overrides a user workflow
+with the same declared name, even if the filenames differ.
+
 The skill runs the bundled checker without executing the workflow or writing
 project configuration. For a direct check, substitute the installed version
 and workflow path as needed.
 
 ```sh
-plugin="${CODEX_HOME:-$HOME/.codex}/plugins/cache/maniple/maniple/0.2.1"
-node "$plugin/dist/plugin/check.js" .agents/workflows/issue-key.ts
+plugin="${CODEX_HOME:-$HOME/.codex}/plugins/cache/maniple/maniple/0.3.0"
+node "$plugin/dist/plugin/check.js" .agents/maniple/issue-key.ts
 ```
 
 The checker and plugin resolve `"maniple"` to the bundled SDK, including in
-local helpers. Keep other dependencies available in the project. A standalone
+local helpers. Keep other dependencies available to the importing file. A standalone
 editor may report TS2307 and omit SDK completions without a local dependency.
 The plugin leaves editor settings and `tsconfig.json` untouched.
 
-After creating or editing a workflow, **open a new Codex chat at the same
-root**. It loads the new schema and implementation together. Ask Codex to
-call `issue_key` with `{"number":42}`. The tool returns `{"key":"BUG-42"}`.
-Keep the old chat open until its pending calls finish.
+Maniple reloads workflows and local ES module helpers inside either
+`.agents/maniple/` tree automatically. Restart the server after changing a
+CommonJS helper or a dependency outside these directories. Check the tool
+list after an edit. Codex CLI 0.180.0-alpha.5.1 kept the old list in an
+open chat even when calls already used the new code. If a tool or schema
+is missing, refresh the client's tool list or open a new Codex chat at
+the same trusted root. Let active calls finish before closing their chat
+or reconnecting the server. No reinstall or configuration change is needed.
+
+Ask Codex to call `issue_key` with `{"number":42}`. The tool returns
+`{"key":"BUG-42"}`.
 
 ### Disable or migrate
+
+**Migrating workflows** — Move project files and their helpers from
+`.agents/workflows/` to `.agents/maniple/`. Maniple ignores the old
+location. Update any paths in your checker commands and TypeScript config.
+To roll back, restore the previous plugin and workflow directory.
 
 To disable the plugin server in one trusted project, put this section in its
 `.codex/config.toml` and open a fresh chat.
@@ -112,7 +130,7 @@ enabled = false
 
 Check the effective registration with `codex mcp get maniple --json`.
 A manual `[mcp_servers.maniple]` entry takes precedence. Keep that entry
-and your linked SDK to pin a project version. To switch to the bundled
+to pin a project version. To switch to the bundled
 server, remove the manual entry and any old `enabled = true` override.
 Keep explicit disablement where desired. Existing workflow imports stay
 the same. Remove the SDK link only if nothing else needs it.
@@ -132,7 +150,7 @@ To return to a local archive, use `maniple@maniple-local` in project overrides a
 ## Try the example
 
 Use Node.js 24.12.0 or later, npm and a signed-in Codex CLI on `PATH`.
-Review the [example workflow](examples/.agents/workflows/extract-issues.ts)
+Review the [example workflow](examples/.agents/maniple/extract-issues.ts)
 before running it. The example uses one real model turn on your local
 Codex profile and counts toward its usage limits.
 
@@ -176,18 +194,18 @@ entry. Start a new Codex session and try this request.
 
 ### Use your own project with manual setup
 
-Build Maniple in its checkout with `npm ci` and `npm run build`. In your
-project, link that checkout so the workflow and server use the same SDK.
+Build Maniple in its checkout with `npm ci` and `npm run build`. The server
+resolves `"maniple"` to its own SDK in both workflow directories. For
+editor completion and local type checking, you can link that checkout.
 
 ```sh
 npm install --save-dev --install-links=false /absolute/path/to/maniple
 ```
 
 Set `cwd` in the MCP entry to your project's absolute path. Put the example
-or your own workflow in `.agents/workflows/` under that directory. Use
-TypeScript that Node.js can run directly and an ESM package
-(`"type": "module"` in `package.json`). Rebuild after changing Maniple and
-restart the server after changing a workflow.
+or your own workflow in `.agents/maniple/` under that directory. Use
+ES modules and TypeScript that Node.js can run directly. Rebuild and
+restart the server after changing Maniple itself.
 
 ### What runs on your machine
 
@@ -243,6 +261,40 @@ commands and agent turns. Subject to deadlines, the runtime waits for pending
 operations and closes its sessions before returning. A caught error allows
 the handler to recover and continue.
 
+### Report progress and ask for input
+
+Import `progress` and `elicit` from `"maniple"`. Nested workflows report to
+the same caller. For example, inside an async workflow handler you can ask
+which checks to run.
+
+```ts
+await progress({ progress: 1, total: 2, message: "Preparing checks" });
+const answer = await elicit({
+  message: "Which checks should run?",
+  requestedSchema: z.object({ suite: z.enum(["unit", "integration"]) }),
+});
+if (answer.action !== "accept") return { skipped: answer.action };
+const { suite } = answer.content;
+await progress({ progress: 2, total: 2, message: `Running ${suite} checks` });
+return exec("npm", ["run", `test:${suite}`]);
+```
+
+`progress({ progress, total?, message? })` resolves to `void`. Both numbers
+must be finite. Increase `progress` with each update for the same active
+token. The client supplies the token. Without one the update is skipped.
+
+`elicit({ message, requestedSchema })` takes a Zod object that can be shown
+as an MCP form. Use enum IDs to choose among objects and look up the object
+in the workflow. For a simple confirmation use `z.object({})`. An accepted
+answer has `action: "accept"` and typed, validated `content`, which is `{}`
+for a confirmation. `"decline"` and `"cancel"` have no content. Either action
+lets the workflow continue. Missing form support, unrepresentable schemas
+and invalid accepted content reject the call.
+
+Questions in one run are shown one at a time. Each answer continues the
+same execution. Waiting counts towards the original workflow deadline.
+Without `timeoutMs`, Maniple adds no limit. Client timeouts can still apply.
+
 ## Timeouts
 
 Set `timeoutMs` on a workflow definition to limit each invocation. The
@@ -263,10 +315,18 @@ unmanaged operations can outlive the deadline.
 
 Agent calls require an active Maniple run with a harness adapter. The internal
 Codex adapter runs turns on ephemeral App Server threads. It uses the local
-profile and declines requests for extra permissions, command execution approval,
-and file change approval. If the App Server exits, its conversations fail.
+profile. If the App Server exits, its conversations fail.
 The next session starts a new server. Concurrent sessions share that server.
 Maniple never replays a prompt after a disconnect.
+
+When Codex asks to run a command, `agent()` and `session.run()` can show
+the command, working directory and supplied reason in a confirmation form.
+An explicit acceptance applies once to that live request. Missing form
+support, incomplete details, a refusal or a failed confirmation cause
+Maniple to decline the command and wait for the turn's outcome. It never
+grants file change approvals, extra permissions or persistent policy
+changes. Direct `exec()` calls run with the server's host permissions
+without this confirmation.
 
 ```ts
 import { agent, session, workflow, z } from "maniple";
@@ -320,20 +380,30 @@ closes remaining sessions when the run ends.
 ## MCP workflows
 
 Put each published workflow in a separate `.ts` file directly under
-`.agents/workflows/`. Use the default export, as in the `fix` example above.
-The plugin supplies `maniple`. Manual setups need a project dependency.
-Use a unique name of 1–128
+`.agents/maniple/` or `~/.agents/maniple/`. Use the default export, as in
+the `fix` example above. Use a unique name of 1–128
 ASCII letters, digits, dots, underscores or hyphens and a nonempty description.
 The input must convert to JSON Schema with an object at the root. This
 restriction applies only to workflows published over MCP.
 
-`tools/list` returns only project workflows in filename order with their
-declared names, descriptions and input schemas. A missing or empty directory
-yields an empty list. Discovery skips subdirectories, symbolic link entries
-and `.d.ts` files. The workflow directory must resolve inside the project.
-Invalid exports, duplicate names, import failures and unsupported schemas
-stop startup. Open a new chat for plugin changes or restart a manually
-configured server.
+`tools/list` returns project workflows first, then user workflows whose
+names remain available, in filename order within each directory. Missing
+directories contribute no tools. Each directory must resolve inside its
+own root. Discovery skips subdirectories, symbolic link entries and
+`.d.ts` files. Put local helpers in a subdirectory. Keep side effects
+inside `run` because module code runs again on reload.
+
+Invalid exports, duplicate names in one directory, import failures and
+unsupported schemas stop startup. On a failed reload, Maniple reports the
+error on stderr and keeps the previous catalog while the project remains
+trusted. Fix the file to resume updates. New calls see the published
+version. Active calls keep their original code even when waiting for input.
+
+Maniple advertises `tools.listChanged` and sends
+`notifications/tools/list_changed` when visible definitions change.
+On MCP 2026-07-28, use `subscriptions/listen` with `toolsListChanged: true`.
+Legacy clients receive the notification directly. Implementation-only
+edits need no list update. A fresh `tools/list` works without a subscription.
 
 The server routes console logs to stderr. Reserve stdout for MCP messages.
 
@@ -357,7 +427,8 @@ your MCP client for the workflow, including agent calls and cleanup.
 
 ### Cancellation
 
-Cancel the pending MCP request to interrupt its commands and agent turns.
+Cancel the active MCP request to interrupt its commands, agent turns and
+input waits. Dismissing a form returns `{ action: "cancel" }` to the workflow.
 Other requests keep running. A cancelled workflow cannot start new SDK work
 or use a late reply. Cleanup can continue after the client stops waiting.
 
@@ -440,14 +511,14 @@ To install this local build, keep the unpacked directory as the marketplace
 source. Run these commands from the checkout.
 
 ```sh
-codex plugin marketplace add "$PWD/dist/maniple-0.2.1"
+codex plugin marketplace add "$PWD/dist/maniple-0.3.0"
 codex plugin add maniple@maniple-local
 ```
 
-To prepare GitHub assets locally, run `npm run build:release -- v0.2.1`
+To prepare GitHub assets locally, run `npm run build:release -- v0.3.0`
 with the tag matching the plugin version. This also builds
 the local marketplace. The two files under `dist/release/` are the plugin
-package `maniple-0.2.1.tgz` and the static npm metadata file `maniple`.
+package `maniple-0.3.0.tgz` and the static npm metadata file `maniple`.
 The build checks the packed files and computes SHA-512 from the final
 archive. It publishes nothing.
 
@@ -493,7 +564,7 @@ mkdir "$profile/codex"
 (
   cd "$profile" || exit 1
   env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" GIT_TERMINAL_PROMPT=0 \
-    codex plugin marketplace add AlexCawl/maniple --ref v0.2.1 &&
+    codex plugin marketplace add AlexCawl/maniple --ref v0.3.0 &&
   env -i PATH="$PATH" HOME="$PWD" CODEX_HOME="$PWD/codex" \
     codex plugin add maniple@maniple
 ) &&
@@ -508,8 +579,10 @@ projects. Remove the temporary profile afterwards.
 Run `npm run test:plugin` with the Codex CLI on `PATH`. It installs the
 packaged marketplace in isolated profiles, checks trust and manual overrides,
 and runs the installed [starter](plugins/maniple/skills/workflow-authoring/assets/issue-key.ts)
-in two clean projects. It also checks SDK resolution, type errors and
-catalog refresh across chats. No login or model turn is needed.
+in two clean projects. It also checks SDK resolution and type errors in
+both workflow directories, invokes updated tools on an open connection
+and compares the tool lists in existing and new chats. No login or model
+turn is needed.
 
 ### Local Codex session test
 
@@ -539,5 +612,5 @@ history only. Both threads share the project files and local profile.
 - `src/sdk/` defines the workflow API exported through `src/index.ts`.
 - `src/runtime/` owns execution scopes, deadlines and session lifetimes.
 - `src/harnesses/` defines the adapter and session contracts and contains the Codex adapter.
-- `src/plugin/` handles trusted plugin discovery and isolated type checking.
-- `src/mcp/` serves trusted workflows over stdio and returns their results.
+- `src/plugin/` provides the bundled workflow type checker.
+- `src/mcp/` discovers and refreshes workflows and serves them over stdio.

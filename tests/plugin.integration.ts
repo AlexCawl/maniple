@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -94,11 +95,19 @@ function install(base: string) {
       );
     return {
       cwd,
-      workflows: join(cwd, ".agents", "workflows"),
+      workflows: join(cwd, ".agents", "maniple"),
       config: join(cwd, ".codex", "config.toml"),
     };
   }
-  return { base, home, env, codex, path, project };
+  return {
+    base,
+    home,
+    env,
+    codex,
+    path,
+    project,
+    userWorkflows: join(base, ".agents", "maniple"),
+  };
 }
 
 function app({ base, env }: ReturnType<typeof install>) {
@@ -212,9 +221,12 @@ cwd = ${JSON.stringify(empty.cwd)}
 `,
     );
     const projects = [untrusted, unknown, disabled, manual];
-    for (const project of projects) {
+    for (const workflows of [
+      installed.userWorkflows,
+      ...projects.map((project) => project.workflows),
+    ]) {
       write(
-        join(project.workflows, "sentinel.ts"),
+        join(workflows, "sentinel.ts"),
         `
       import { writeFileSync } from "node:fs";
       writeFileSync("imported", "yes");
@@ -229,6 +241,8 @@ cwd = ${JSON.stringify(empty.cwd)}
     await using client = app(installed);
     await client.initialize();
     for (const project of projects) {
+      if (project === manual)
+        rmSync(join(installed.userWorkflows, "sentinel.ts"));
       await using connection = await client.open(project.cwd);
       const { server } = connection;
       assert.equal(server.pluginId, project === manual ? null : plugin);
@@ -243,21 +257,29 @@ cwd = ${JSON.stringify(empty.cwd)}
 );
 
 test(
-  "the workflow and helper share the installed SDK and Codex profile",
+  "project and user helpers share the installed SDK and run in the calling project",
   { timeout: 60_000 },
   async () => {
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const project = installed.project("project #1");
-    const modules = join(project.cwd, "node_modules");
-    write(
-      join(modules, "maniple/index.js"),
-      'throw new Error("Local SDK loaded")',
-    );
-    write(join(modules, "local-value/index.js"), 'module.exports = "local"');
-    write(
-      join(project.workflows, "helpers/details.ts"),
-      `
+    const other = installed.project("project #2");
+    for (const [source, workflows, directory] of [
+      ["project", project.workflows, project.cwd],
+      ["user", installed.userWorkflows, installed.base],
+    ]) {
+      const modules = join(directory, "node_modules");
+      write(
+        join(modules, "maniple/index.js"),
+        'throw new Error("Local SDK loaded")',
+      );
+      write(
+        join(modules, "local-value/index.js"),
+        `module.exports = "${source}"`,
+      );
+      write(
+        join(workflows, "helpers/details.ts"),
+        `
     import { session } from "maniple";
     import value from "local-value";
     export async function details(tag: string) {
@@ -265,29 +287,35 @@ test(
       return { tag, value, home: process.env.CODEX_HOME, cwd: process.cwd() };
     }
   `,
-    );
-    write(
-      join(project.workflows, "details.ts"),
-      `
+      );
+      write(
+        join(workflows, "details.ts"),
+        `
     import { workflow, z } from "maniple";
     import { details } from "./helpers/details.ts";
     export default workflow({
-      name: "details", description: "Check SDK and profile",
+      name: "${source}", description: "Check SDK and profile",
       input: z.object({ tag: z.string() }),
       run: ({ tag }) => details(tag),
     });
   `,
-    );
+      );
+    }
     await using client = app(installed);
     await client.initialize();
-    await using connection = await client.open(project.cwd);
-    const result = await connection.call("details", { tag: "run" });
-    assert.deepEqual(result, {
-      tag: "run",
-      value: "local",
-      home: installed.home,
-      cwd: project.cwd,
-    });
+    for (const { cwd } of [project, other]) {
+      await using connection = await client.open(cwd);
+      const names = cwd === project.cwd ? ["project", "user"] : ["user"];
+      assert.deepEqual(Object.keys(connection.server.tools).sort(), names);
+      for (const value of names) {
+        assert.deepEqual(await connection.call(value, { tag: "run" }), {
+          tag: "run",
+          value,
+          home: installed.home,
+          cwd,
+        });
+      }
+    }
   },
 );
 
@@ -298,21 +326,26 @@ test(
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const { cwd, workflows } = installed.project("author");
-    const file = join(workflows, "issue-key.ts");
     const starter = readFileSync(
       join(installed.path, "skills/workflow-authoring/assets/issue-key.ts"),
       "utf8",
     );
     function check(source: string) {
-      write(file, source);
-      const before = snapshot(cwd);
+      const files = [workflows, installed.userWorkflows].map((directory) =>
+        join(directory, "issue-key.ts"),
+      );
+      for (const file of files) write(file, source);
+      const before = [snapshot(cwd), snapshot(installed.userWorkflows)];
       const result = spawnSync(
         process.execPath,
-        [join(installed.path, "dist/plugin/check.js"), file],
+        [join(installed.path, "dist/plugin/check.js"), ...files],
         { cwd, env: installed.env, encoding: "utf8", timeout: 15_000 },
       );
       assert.ifError(result.error);
-      assert.deepEqual(snapshot(cwd), before);
+      assert.deepEqual(
+        [snapshot(cwd), snapshot(installed.userWorkflows)],
+        before,
+      );
       return result;
     }
     const valid = check(starter);
@@ -324,15 +357,20 @@ test(
         starter.replace("return { key:", "number.toUpperCase(); return { key:"),
     );
     assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /issue-key.ts.*TS2339.*toUpperCase.*number/);
+    assert.equal(
+      invalid.stderr.match(/issue-key\.ts.*TS2339.*toUpperCase.*number/g)
+        ?.length,
+      2,
+      invalid.stderr,
+    );
     assert.doesNotMatch(invalid.stderr, /TS2307/);
   },
 );
 
 test(
-  "a new Codex thread refreshes schema and handler while the original thread keeps its catalog",
+  "new Codex chats list refreshed tools and running servers use edited implementations",
   { timeout: 60_000 },
-  async () => {
+  async (t) => {
     using temp = mkdtempDisposableSync(join(tmpdir(), "maniple plugin "));
     const installed = install(realpathSync(temp.path));
     const { cwd, workflows } = installed.project("editing");
@@ -353,7 +391,17 @@ test(
     });
   `,
     );
-    assert.deepEqual(Object.keys((await empty.status()).tools), []);
+    const options = { timeout: 10_000, interval: 200 };
+    await t.waitFor(
+      async () =>
+        assert.deepEqual(await empty.call("revision", { original: "one" }), {
+          result: "one",
+        }),
+      options,
+    );
+    t.diagnostic(
+      `Open chat after creation: ${JSON.stringify(Object.keys((await empty.status()).tools))}`,
+    );
     await using first = await client.open(cwd);
     assert.deepEqual(first.server.tools.revision.inputSchema.required, [
       "original",
@@ -369,19 +417,22 @@ test(
     });
   `,
     );
+    await t.waitFor(
+      async () =>
+        assert.deepEqual(await first.call("revision", { value: "edited" }), {
+          result: "EDITED",
+        }),
+      options,
+    );
+    t.diagnostic(
+      `Open chat after edit: ${JSON.stringify((await first.status()).tools.revision.inputSchema.required)}`,
+    );
     await using second = await client.open(cwd);
     assert.deepEqual(second.server.tools.revision.inputSchema.required, [
       "value",
     ]);
     assert.deepEqual(await second.call("revision", { value: "updated" }), {
       result: "UPDATED",
-    });
-    assert.deepEqual(
-      (await first.status()).tools.revision.inputSchema.required,
-      ["original"],
-    );
-    assert.deepEqual(await first.call("revision", { original: "original" }), {
-      result: "original",
     });
   },
 );

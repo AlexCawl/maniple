@@ -31,7 +31,8 @@ export async function startSession(
   }
 
   return {
-    startTurn: (prompt, schema) => startTurn(client, threadId, prompt, schema),
+    startTurn: (prompt, schema, approval) =>
+      startTurn(client, threadId, prompt, schema, approval),
     close: unsubscribe,
   };
 }

@@ -5,6 +5,8 @@ import {
   mkdirSync,
   mkdtempDisposableSync,
   readFileSync,
+  realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -12,9 +14,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import manifest from "#plugin" with { type: "json" };
-import { Client, ProtocolErrorCode } from "@modelcontextprotocol/client";
+import {
+  Client,
+  ProtocolErrorCode,
+  type ClientOptions,
+} from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { z } from "zod";
+import { watchWorkflows } from "../src/mcp/catalog.ts";
 import { discoverWorkflows, workflowDirectory } from "../src/mcp/discovery.ts";
 
 const entry = join(import.meta.dirname, "../src/mcp/stdio.ts");
@@ -22,12 +29,13 @@ const sdk = new URL("../src/index.ts", import.meta.url).href;
 
 function project() {
   const dir = mkdtempDisposableSync(join(tmpdir(), "maniple mcp "));
-  const cwd = dir.path;
+  const cwd = realpathSync(dir.path);
   const directory = workflowDirectory(cwd);
   writeFileSync(join(cwd, "package.json"), '{"type":"module"}');
   return {
     cwd,
     directory,
+    discover: () => discoverWorkflows(cwd, cwd),
     write(file: string, source: string) {
       mkdirSync(directory, { recursive: true });
       writeFileSync(
@@ -41,13 +49,20 @@ function project() {
 
 async function connect(
   cwd: string,
-  options: { args?: string[]; env?: Record<string, string> } = {},
+  options: {
+    args?: string[];
+    env?: Record<string, string>;
+    client?: ClientOptions;
+  } = {},
 ) {
-  const client = new Client({ name: "maniple-test", version: "1.0.0" });
+  const client = new Client(
+    { name: "maniple-test", version: "1.0.0" },
+    options.client,
+  );
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [entry, ...(options.args ?? [])],
-    env: options.env,
+    env: { HOME: cwd, USERPROFILE: cwd, ...options.env },
     cwd,
     stderr: "pipe",
   });
@@ -151,7 +166,6 @@ test("one stdio server lists both workflows with their original input schemas", 
   });
   assert.equal(fix.additionalProperties, false);
 
-  dir.write("new.ts", 'throw new Error("Unexpected reload");');
   assert.deepEqual((await client.listTools()).tools, tools);
   assert.equal(mcp.diagnostics.split("Loading review").length - 1, 1);
 });
@@ -368,7 +382,7 @@ test(
 );
 
 test(
-  "manual and plugin servers leave agent and session permissions to Codex",
+  "manual and plugin servers preserve Codex permissions and forward command approvals",
   { skip: process.platform === "win32" },
   async () => {
     using dir = project();
@@ -387,13 +401,19 @@ test(
     );
     writeFileSync(
       join(dir.cwd, "codex"),
-      '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" normal "$@"\n',
+      '#!/bin/sh\nexec "$NODE" "$FIXTURE" "$LOG" commands "$@"\n',
       { mode: 0o755 },
     );
     for (const args of [[], ["--codex-plugin"]]) {
       const path = join(dir.cwd, args.length ? "plugin.jsonl" : "manual.jsonl");
       await using mcp = await connect(dir.cwd, {
         args,
+        client: {
+          capabilities: { elicitation: { form: {} } },
+          versionNegotiation: {
+            mode: args.length ? "legacy" : { pin: "2026-07-28" },
+          },
+        },
         env: {
           PATH: dir.cwd,
           NODE: process.execPath,
@@ -401,7 +421,17 @@ test(
           LOG: path,
         },
       });
-      assert.deepEqual(await mcp.call("review"), { result: "ok" });
+      const questions: string[] = [];
+      mcp.client.setRequestHandler("elicitation/create", ({ params }) => {
+        assert.equal(params.mode, "form");
+        assert.deepEqual(params.requestedSchema.properties, {});
+        questions.push(params.message);
+        return { action: questions.length === 1 ? "accept" : "decline" };
+      });
+      assert.deepEqual(await mcp.call("review"), { result: "decline" });
+      assert.equal(questions.length, 2);
+      assert.match(questions[0], /npm run ok -- thread-1/);
+      assert.match(questions[1], /npm run accept -- thread-2/);
       const log = readFileSync(path, "utf8");
       assert.equal(log.match(/"thread\/start"/g)?.length, 2);
       assert.doesNotMatch(log, /"sandbox"|"approvalPolicy"/);
@@ -411,9 +441,9 @@ test(
 
 test("missing and empty workflow directories yield an empty registry", async () => {
   using dir = project();
-  assert.equal((await discoverWorkflows(dir.cwd)).size, 0);
+  assert.equal((await dir.discover()).workflows.size, 0);
   mkdirSync(dir.directory, { recursive: true });
-  assert.equal((await discoverWorkflows(dir.cwd)).size, 0);
+  assert.equal((await dir.discover()).workflows.size, 0);
 });
 
 test("only direct TypeScript source files are discovered", async () => {
@@ -427,7 +457,7 @@ test("only direct TypeScript source files are discovered", async () => {
     join(dir.directory, "nested/child.ts"),
     join(dir.directory, "link.ts"),
   );
-  assert.equal((await discoverWorkflows(dir.cwd)).size, 0);
+  assert.equal((await dir.discover()).workflows.size, 0);
 });
 
 test("a linked workflow directory cannot load another project's modules", async () => {
@@ -436,7 +466,7 @@ test("a linked workflow directory cannot load another project's modules", async 
   other.write("external.ts", 'throw new Error("Unexpected import");');
   mkdirSync(join(dir.cwd, ".agents"));
   symlinkSync(other.directory, dir.directory, "dir");
-  await assert.rejects(discoverWorkflows(dir.cwd), /outside the project/);
+  await assert.rejects(dir.discover(), /outside the project/);
 });
 
 test("the registry keeps the original callable under its declared name", async () => {
@@ -452,7 +482,7 @@ test("the registry keeps the original callable under its declared name", async (
     });
   `,
   );
-  const workflows = await discoverWorkflows(dir.cwd);
+  const { workflows } = await dir.discover();
   const issueKey = workflows.get("issue_key");
   assert.ok(issueKey);
   assert.equal(await issueKey({ number: "41" }), 42);
@@ -466,7 +496,7 @@ test("duplicate workflow names identify both source files", async () => {
   dir.write("second.ts", source);
   dir.write("first.ts", source);
   await assert.rejects(
-    discoverWorkflows(dir.cwd),
+    dir.discover(),
     /Duplicate workflow "review".*first\.ts.*second\.ts/,
   );
 });
@@ -480,14 +510,14 @@ test("invalid exports and metadata identify the offending file", async () => {
   ]) {
     using dir = project();
     dir.write("invalid.ts", source);
-    await assert.rejects(discoverWorkflows(dir.cwd), /invalid\.ts/);
+    await assert.rejects(dir.discover(), /invalid\.ts/);
   }
 });
 
 test("a missing dependency fails discovery instead of returning an empty registry", async () => {
   using dir = project();
   dir.write("broken.ts", 'import "./missing.ts";');
-  await assert.rejects(discoverWorkflows(dir.cwd), {
+  await assert.rejects(dir.discover(), {
     code: "ERR_MODULE_NOT_FOUND",
   });
 });
@@ -496,6 +526,7 @@ function assertStartupFails(cwd: string, message: RegExp) {
   const result = spawnSync(process.execPath, [entry], {
     cwd,
     encoding: "utf8",
+    env: { ...process.env, HOME: cwd, USERPROFILE: cwd },
     timeout: 5000,
   });
   assert.equal(result.status, 1);
@@ -528,4 +559,258 @@ test("the server rejects unsupported input schemas at startup", () => {
     );
     assertStartupFails(dir.cwd, /MCP workflow "invalid".*object input/);
   }
+});
+
+function tool(name: string, value: string) {
+  return `export default workflow({
+    name: "${name}", description: "${value}", input: z.object({}), run: () => "${value}",
+  });`;
+}
+
+test("project names override user workflows without hiding invalid user files", async () => {
+  using dir = project();
+  using home = project();
+  dir.write("b.ts", tool("second", "project"));
+  dir.write("a.ts", tool("first", "project"));
+  home.write("a.ts", tool("second", "user"));
+  home.write("b.ts", tool("third", "user"));
+  const catalog = await discoverWorkflows(dir.cwd, home.cwd);
+  assert.deepEqual(
+    catalog.tools.map(({ name }) => name),
+    ["first", "second", "third"],
+  );
+  assert.equal(await catalog.workflows.get("second")?.({}), "project");
+  home.write("c.ts", tool("second", "duplicate"));
+  await assert.rejects(
+    discoverWorkflows(dir.cwd, home.cwd),
+    /Duplicate workflow "second".*a\.ts.*c\.ts/,
+  );
+  home.write("c.ts", tool("other", "valid"));
+  home.write(
+    "a.ts",
+    tool("second", "user").replace("z.object({})", "z.string()"),
+  );
+  await assert.rejects(
+    discoverWorkflows(dir.cwd, home.cwd),
+    /MCP workflow "second"/,
+  );
+});
+
+test("the user directory cannot link outside the user's home", async () => {
+  using dir = project();
+  using home = project();
+  dir.write("file.ts", tool("inside", "project"));
+  mkdirSync(join(home.cwd, ".agents"));
+  symlinkSync(dir.directory, home.directory, "dir");
+  await assert.rejects(
+    discoverWorkflows(dir.cwd, home.cwd),
+    /outside the user home/,
+  );
+});
+
+test("a missing home does not block project workflows or later user discovery", async (t) => {
+  using dir = project();
+  using parent = project();
+  const home = join(parent.cwd, "missing", "home");
+  dir.write("one.ts", tool("one", "project"));
+  await using catalog = await watchWorkflows(dir.cwd, undefined, home);
+  assert.deepEqual([...catalog.workflows.keys()], ["one"]);
+  assert.equal(existsSync(home), false);
+
+  const directory = workflowDirectory(home);
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    join(directory, "two.ts"),
+    `import { workflow, z } from "maniple";\n${tool("two", "user")}`,
+  );
+  await t.waitFor(() =>
+    assert.deepEqual([...catalog.workflows.keys()], ["one", "two"]),
+  );
+});
+
+test("losing project trust clears both sources before importing any edits", async (t) => {
+  using dir = project();
+  using home = project();
+  dir.write("one.ts", tool("one", "project"));
+  home.write("two.ts", tool("two", "user"));
+  let trusted = true;
+  const checkTrust = async () => {
+    if (!trusted) throw new Error("Profile unavailable");
+    return true;
+  };
+  await using catalog = await watchWorkflows(dir.cwd, checkTrust, home.cwd);
+  assert.deepEqual([...catalog.workflows.keys()], ["one", "two"]);
+  trusted = false;
+  const marker = join(dir.cwd, "imported");
+  const sentinel = `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "yes");`;
+  dir.write("one.ts", sentinel + tool("one", "changed"));
+  home.write("two.ts", sentinel + tool("two", "changed"));
+  await t.waitFor(() => assert.deepEqual(catalog.tools, []));
+  assert.equal(catalog.workflows.size, 0);
+  assert.equal(existsSync(marker), false);
+  trusted = true;
+  home.write("two.ts", tool("two", "restored"));
+  await t.waitFor(() => assert.equal(catalog.tools.length, 2));
+  assert.equal(existsSync(marker), true);
+});
+
+const modern = { versionNegotiation: { mode: { pin: "2026-07-28" } } };
+
+test("a modern client can refresh without subscribing and stop listening after updates", async (t) => {
+  using dir = project();
+  using home = project();
+  await using mcp = await connect(dir.cwd, {
+    env: { HOME: home.cwd, USERPROFILE: home.cwd },
+    client: modern,
+  });
+  const { client } = mcp;
+  assert.equal(client.getServerCapabilities()?.tools?.listChanged, true);
+  let changes = 0;
+  client.setNotificationHandler("notifications/tools/list_changed", () => {
+    changes++;
+  });
+  assert.deepEqual((await client.listTools()).tools, []);
+
+  home.write("shared.ts", tool("same", "user"));
+  await t.waitFor(async () =>
+    assert.equal((await client.listTools()).tools[0]?.description, "user"),
+  );
+  assert.deepEqual(await mcp.call("same"), { result: "user" });
+  assert.equal(changes, 0);
+
+  const subscription = await client.listen({ toolsListChanged: true });
+  assert.equal(subscription.honoredFilter.toolsListChanged, true);
+  dir.write("override.ts", tool("same", "project"));
+  await t.waitFor(() => assert.equal(changes, 1));
+  assert.equal((await client.listTools()).tools[0].description, "project");
+  assert.deepEqual(await mcp.call("same"), { result: "project" });
+
+  dir.write(
+    "override.ts",
+    `export default workflow({
+    name: "same", description: "project", input: z.object({ value: z.number() }), run: ({ value }) => value,
+  });`,
+  );
+  await t.waitFor(() => assert.equal(changes, 2));
+  assert.deepEqual((await client.listTools()).tools[0].inputSchema.required, [
+    "value",
+  ]);
+  assert.deepEqual(await mcp.call("same", { value: 17 }), { result: 17 });
+  rmSync(join(dir.directory, "override.ts"));
+  await t.waitFor(() => assert.equal(changes, 3));
+  assert.deepEqual(await mcp.call("same"), { result: "user" });
+
+  await subscription.close();
+  home.write("shared.ts", tool("renamed", "new"));
+  await t.waitFor(async () =>
+    assert.equal((await client.listTools()).tools[0]?.name, "renamed"),
+  );
+  assert.deepEqual(await mcp.call("renamed"), { result: "new" });
+  assert.equal(changes, 3);
+});
+
+test("legacy clients receive list changes and retain the whole last valid catalog after errors", async (t) => {
+  using dir = project();
+  dir.write("a.ts", tool("stable", "original"));
+  dir.write("b.ts", tool("other", "valid"));
+  await using mcp = await connect(dir.cwd);
+  const { client } = mcp;
+  assert.equal(client.getServerCapabilities()?.tools?.listChanged, true);
+  let changes = 0;
+  client.setNotificationHandler("notifications/tools/list_changed", () => {
+    changes++;
+  });
+  const original = (await client.listTools()).tools;
+  dir.write(
+    "b.ts",
+    tool("other", "invalid").replace("z.object({})", "z.string()"),
+  );
+  dir.write("a.ts", tool("stable", "changed"));
+  await t.waitFor(() => assert.match(mcp.diagnostics, /MCP workflow "other"/));
+  assert.deepEqual((await client.listTools()).tools, original);
+  assert.deepEqual(await mcp.call("stable"), { result: "original" });
+  assert.equal(changes, 0);
+  dir.write("b.ts", tool("other", "valid"));
+  await t.waitFor(() => assert.equal(changes, 1));
+  assert.deepEqual(await mcp.call("stable"), { result: "changed" });
+  rmSync(dir.directory, { recursive: true });
+  await t.waitFor(() => assert.equal(changes, 2));
+  assert.deepEqual((await client.listTools()).tools, []);
+  dir.write("new.ts", tool("new", "replacement"));
+  await t.waitFor(() => assert.equal(changes, 3));
+  assert.deepEqual(await mcp.call("new"), { result: "replacement" });
+});
+
+test("local helper edits keep the schema and pending calls retain the original workflow after removal", async (t) => {
+  using dir = project();
+  mkdirSync(join(dir.directory, "helpers"), { recursive: true });
+  const helper = join(dir.directory, "helpers", "value.ts");
+  writeFileSync(helper, 'export const value: string = "original";');
+  dir.write(
+    "run.ts",
+    `
+    import { elicit } from "maniple";
+    import { value } from "./helpers/value.ts";
+    export default workflow({
+      name: "run", description: "Test a helper",
+      input: z.object({ ask: z.boolean() }),
+      async run({ ask }) {
+        if (ask) await elicit({ message: "Proceed?", requestedSchema: z.object({}) });
+        return value;
+      },
+    });
+  `,
+  );
+  await using mcp = await connect(dir.cwd, {
+    client: { ...modern, capabilities: { elicitation: { form: {} } } },
+  });
+  const { client } = mcp;
+  let changes = 0;
+  client.setNotificationHandler("notifications/tools/list_changed", () => {
+    changes++;
+  });
+  const subscription = await client.listen({ toolsListChanged: true });
+  const response = Promise.withResolvers<void>();
+  let asked = false;
+  client.setRequestHandler("elicitation/create", async () => {
+    asked = true;
+    await response.promise;
+    return { action: "accept", content: {} };
+  });
+  const original = mcp.call("run", { ask: true });
+  await t.waitFor(() => assert.ok(asked));
+  writeFileSync(helper, 'export const value: string = "new";');
+  await t.waitFor(async () =>
+    assert.deepEqual(await mcp.call("run", { ask: false }), { result: "new" }),
+  );
+  assert.equal(changes, 0);
+  rmSync(join(dir.directory, "run.ts"));
+  await t.waitFor(() => assert.equal(changes, 1));
+  await assert.rejects(
+    client.callTool({ name: "run", arguments: { ask: false } }),
+    { code: ProtocolErrorCode.InvalidParams },
+  );
+  response.resolve();
+  assert.deepEqual(await original, { result: "original" });
+  await subscription.close();
+});
+
+test("watching recovers when the parent temporarily becomes a file", async (t) => {
+  using dir = project();
+  const parent = join(dir.cwd, ".agents");
+  dir.write("one.ts", tool("one", "original"));
+  await using mcp = await connect(dir.cwd);
+  rmSync(parent, { recursive: true });
+  writeFileSync(parent, "temporarily unavailable");
+  await t.waitFor(() => assert.match(mcp.diagnostics, /ENOTDIR/));
+  assert.deepEqual(await mcp.call("one"), { result: "original" });
+  rmSync(parent);
+  dir.write("two.ts", tool("two", "replacement"));
+  await t.waitFor(async () =>
+    assert.deepEqual(await mcp.call("two"), { result: "replacement" }),
+  );
+  rmSync(parent, { recursive: true });
+  await t.waitFor(async () =>
+    assert.deepEqual((await mcp.client.listTools()).tools, []),
+  );
 });

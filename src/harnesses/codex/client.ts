@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import plugin from "#plugin" with { type: "json" };
+import type { CommandApproval } from "../harness.ts";
 
 type Requests = {
   initialize: {
@@ -50,6 +51,7 @@ const responses = {
   }),
 };
 
+const requestId = z.union([z.string().min(1), z.int()]);
 const incoming = z.union([
   z.object({
     method: z.string(),
@@ -71,12 +73,33 @@ const itemCompleted = threadEvent.extend({
 const turnCompleted = threadEvent.extend({
   turn: z.looseObject({ id: z.string().min(1) }),
 });
+const commandRequest = threadEvent.extend({
+  turnId: z.string().min(1),
+  itemId: z.string().regex(/\S/),
+  kind: z.literal("command").optional(),
+  command: z.string().regex(/\S/),
+  cwd: z.string().regex(/\S/),
+  reason: z.string().nullish(),
+  additionalPermissions: z.null().optional(),
+  networkApprovalContext: z.null().optional(),
+  availableDecisions: z
+    .array(z.unknown())
+    .refine((choices) => choices.includes("accept"))
+    .nullish(),
+});
+const resolvedRequest = threadEvent.extend({
+  requestId,
+});
 
 export type CodexEvent = z.output<typeof itemCompleted | typeof turnCompleted>;
 
 interface Listener {
   onEvent(event: CodexEvent): void;
   reject(error: Error): void;
+  commandApproval(
+    turnId: string,
+    itemId: string,
+  ): Promise<CommandApproval | undefined>;
 }
 
 function serverReply(id: string | number, method: string) {
@@ -112,6 +135,10 @@ export function createCodexClient(
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const pending = new Map<number, PromiseWithResolvers<unknown>>();
   const listeners = new Map<string, Listener>();
+  const approvals = new Map<
+    string | number,
+    { threadId: string; controller: AbortController }
+  >();
   let nextId = 0;
   let stopped: Error | undefined;
 
@@ -122,6 +149,8 @@ export function createCodexClient(
     pending.clear();
     for (const listener of listeners.values()) listener.reject(error);
     listeners.clear();
+    for (const request of approvals.values()) request.controller.abort();
+    approvals.clear();
     child.stdin.end();
     if (child.exitCode === null && child.signalCode === null) {
       const timer = setTimeout(() => child.kill("SIGKILL"), 1000).unref();
@@ -145,6 +174,64 @@ export function createCodexClient(
     child.stdin.write(JSON.stringify(message) + "\n");
   }
 
+  async function ask(
+    id: string | number,
+    params: z.output<typeof commandRequest>,
+    listener: Listener,
+  ) {
+    const { threadId, turnId, cwd, command, reason } = params;
+    const request = { threadId, controller: new AbortController() };
+    approvals.set(id, request);
+    let decision = "decline";
+    try {
+      const approval = await listener.commandApproval(turnId, params.itemId);
+      if (approval) {
+        const signal = AbortSignal.any([
+          request.controller.signal,
+          approval.signal,
+        ]);
+        signal.throwIfAborted();
+        const message = [
+          `Allow this Codex command once in ${cwd}?`,
+          command,
+          reason,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        if ((await approval.confirm(message, signal)) && !signal.aborted) {
+          decision = "accept";
+        }
+      }
+    } catch {
+      // An unavailable or failed form cannot authorize a command.
+    }
+    if (approvals.get(id) !== request) return;
+    approvals.delete(id);
+    send({ id, result: { decision } });
+  }
+
+  function serverRequest(id: string | number, method: string, params: unknown) {
+    const previous = approvals.get(id);
+    if (previous) {
+      // A repeated live ID makes both requests ambiguous.
+      approvals.delete(id);
+      previous.controller.abort();
+    } else if (
+      method === "item/commandExecution/requestApproval" &&
+      requestId.safeParse(id).success
+    ) {
+      const command = commandRequest.safeParse(params);
+      if (command.success) {
+        const listener = listeners.get(command.data.threadId);
+        if (listener) {
+          void ask(id, command.data, listener).catch(stop);
+          return;
+        }
+      }
+    }
+    send(serverReply(id, method));
+  }
+
   function dispatch(
     schema: typeof itemCompleted | typeof turnCompleted,
     params: unknown,
@@ -166,7 +253,14 @@ export function createCodexClient(
       if ("method" in message) {
         // Server requests use a separate ID space from our pending requests.
         if (message.id !== undefined) {
-          send(serverReply(message.id, message.method));
+          serverRequest(message.id, message.method, message.params);
+        } else if (message.method === "serverRequest/resolved") {
+          const { requestId, threadId } = resolvedRequest.parse(message.params);
+          const request = approvals.get(requestId);
+          if (request?.threadId === threadId) {
+            approvals.delete(requestId);
+            request.controller.abort();
+          }
         } else if (message.method === "item/completed") {
           dispatch(itemCompleted, message.params);
         } else if (message.method === "turn/completed") {

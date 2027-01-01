@@ -23,14 +23,18 @@ const waiting: unknown[] = [];
 let turnCount = 0;
 let finishFirst: (() => void) | undefined;
 let afterApprovals: (() => void) | undefined;
+const decisions = new Map<number, (decision: string) => void>();
 const held = new Map<
   string,
-  { turnId: string; finish(status?: string): void }
+  { turnId: string; finish(status?: string): void; resolveApproval?(): void }
 >();
 
 function startTurn(id: number, threadId: string, prompt: string) {
   // Reuse a turn ID across threads to exercise both routing keys.
-  const turnId = mode === "interleaved" ? "shared" : `turn-${++turnCount}`;
+  const turnId =
+    mode === "interleaved" || (mode === "commands" && prompt === "shared")
+      ? "shared"
+      : `turn-${++turnCount}`;
   const ids = { threadId, turnId };
   const acknowledge = () =>
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
@@ -76,6 +80,81 @@ function startTurn(id: number, threadId: string, prompt: string) {
     acknowledge();
     return;
   }
+  if (mode === "commands" && prompt !== "release" && prompt !== "resolve") {
+    const overrides: Record<string, object> = {
+      "wrong turn": { turnId: "old" },
+      "wrong thread": { threadId: "other" },
+      "missing item": { itemId: undefined },
+      "missing command": { command: null },
+      "missing cwd": { cwd: " " },
+      "extra permissions": {
+        additionalPermissions: { network: { enabled: true } },
+      },
+      network: {
+        networkApprovalContext: { host: "example.com", protocol: "https" },
+      },
+      "policy only": { availableDecisions: ["acceptForSession", "decline"] },
+      stdin: { kind: "writeStdin" },
+      checkpoint: { kind: "humanCommand" },
+    };
+    const request = {
+      id,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        ...ids,
+        command: `npm run ${prompt} -- ${threadId}`,
+        cwd: process.cwd(),
+        reason: "Run the checks",
+        kind: "command",
+        itemId: `item-${id}`,
+        startedAtMs: Date.now(),
+        proposedExecpolicyAmendment: ["npm", "run"],
+        ...overrides[prompt],
+      },
+    };
+    const completeCommand = (itemId = request.params.itemId) =>
+      send({
+        method: "item/completed",
+        params: {
+          ...ids,
+          completedAtMs: Date.now(),
+          item: {
+            type: "commandExecution",
+            id: itemId,
+            command: request.params.command,
+            commandActions: [],
+            cwd: request.params.cwd,
+            status: "completed",
+          },
+        },
+      });
+    held.set(threadId, {
+      turnId,
+      finish,
+      resolveApproval() {
+        if (prompt === "finish item") return completeCommand();
+        if (prompt === "finish sibling") return completeCommand("other");
+        send({
+          method: "serverRequest/resolved",
+          params: { threadId, requestId: id },
+        });
+        send({ ...request, params: { ...request.params, command: "retry" } });
+      },
+    });
+    decisions.set(id, (decision) => {
+      if (held.get(threadId)?.turnId !== turnId) return;
+      held.delete(threadId);
+      reply(decision);
+      finish();
+    });
+    if (prompt !== "early") acknowledge();
+    if (prompt === "pending") reply("finished");
+    if (prompt === "stale item") completeCommand();
+    send(request);
+    if (prompt === "duplicate") send(request);
+    if (prompt === "early") acknowledge();
+    return;
+  }
   if (prompt === "reject start") {
     send({ id, error: { code: -32000, message: "Start refused" } });
     return;
@@ -104,6 +183,10 @@ function startTurn(id: number, threadId: string, prompt: string) {
       for (const turn of held.values()) turn.finish();
       held.clear();
       reply("released");
+      break;
+    case "resolve":
+      for (const turn of held.values()) turn.resolveApproval?.();
+      reply("resolved");
       break;
     case "phases":
       send({
@@ -167,6 +250,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id, method } = message;
   switch (method) {
     case undefined:
+      if (decisions.has(id)) {
+        decisions.get(id)!(message.result.decision);
+        decisions.delete(id);
+        break;
+      }
       if (!afterApprovals) throw new Error("Unexpected client reply");
       if (id === "unknown") {
         afterApprovals();
